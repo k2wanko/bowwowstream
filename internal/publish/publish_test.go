@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -171,6 +172,34 @@ func TestNothingIsSentForABrokenInput(t *testing.T) {
 	case <-accepted:
 		t.Fatal("connected to the server for a broken input")
 	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+func TestKeyRefusedByHangingUp(t *testing.T) {
+	srv, err := rtmptest.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	srv.RejectKey, srv.CloseOnReject = "wrong", true
+	var src bytes.Buffer
+	_ = stream(&src, 5, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err = Run(ctx, &src, Config{Endpoint: endpoint(t, srv.Addr(), "wrong"), Dial: netx.Options{Transport: "direct"}, Retries: -1, FirstRetries: 5})
+	var se *rtmp.StatusError
+	if !errors.As(err, &se) || !strings.Contains(err.Error(), "stream key") {
+		t.Fatalf("got %v", err)
+	}
+	if n := srv.Count(); n != 1 {
+		t.Fatalf("a key the server hung up on was tried %d times", n)
+	}
+}
+
+func TestEmptyInputIsAnError(t *testing.T) {
+	err := Run(context.Background(), bytes.NewReader(nil), Config{Endpoint: endpoint(t, "127.0.0.1:1", "k"), Dial: netx.Options{Transport: "direct"}})
+	if !errors.Is(err, ErrNothing) {
+		t.Fatalf("got %v", err)
 	}
 }
 

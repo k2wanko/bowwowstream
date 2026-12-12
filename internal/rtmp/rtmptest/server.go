@@ -31,6 +31,8 @@ type Server struct {
 	DropAfter int
 	// RejectKey makes publish fail with NetStream.Publish.BadName for this stream name.
 	RejectKey string
+	// CloseOnReject drops the connection for RejectKey instead of answering, as YouTube does.
+	CloseOnReject bool
 
 	// Changed receives a value each time a message is recorded.
 	Changed chan struct{}
@@ -52,6 +54,13 @@ func (s *Server) Addr() string { return s.ln.Addr().String() }
 
 // Close stops listening.
 func (s *Server) Close() error { return s.ln.Close() }
+
+// Count is how many sessions have connected; unlike Snapshot it is safe while a session is still running.
+func (s *Server) Count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.Sessions)
+}
 
 // Snapshot copies the sessions.
 func (s *Server) Snapshot() []Session {
@@ -130,6 +139,9 @@ func (s *Server) handle(c net.Conn) {
 				sess.Stream = amf.String(vals[3])
 				code, level := "NetStream.Publish.Start", "status"
 				if s.RejectKey != "" && sess.Stream == s.RejectKey {
+					if s.CloseOnReject {
+						return
+					}
 					code, level = "NetStream.Publish.BadName", "error"
 				}
 				_ = w.Write(&rtmp.Message{CSID: 5, Type: rtmp.TypeCommandAMF0, StreamID: 1, Payload: amf.MustEncode("onStatus", 0.0,

@@ -37,7 +37,8 @@ usage:
   bowwowstream update                                    install the latest release
   bowwowstream --version
 
-Run "bowwowstream stream -h" for the stream options. The stream key can also come from --key-file or
+` + liveUsage + `
+Run "bowwowstream stream -h" or "bowwowstream start -h" for the options. The stream key can also come from --key-file or
 BOWWOW_STREAM_KEY, so that it stays out of the command line; logs never show it.
 `
 
@@ -60,6 +61,34 @@ func main() {
 		}
 	case "update":
 		err = runUpdate(ctx)
+	case "start":
+		err = runStart(os.Args[2:])
+	case "stop":
+		err = runStop(os.Args[2:])
+	case "status":
+		err = runStatus(os.Args[2:])
+		if errors.Is(err, errNotRunning) {
+			os.Exit(3)
+		}
+	case "resume":
+		err = runResume(os.Args[2:])
+	case "image":
+		err = runImage(os.Args[2:])
+	case "play":
+		err = runPlay(os.Args[2:])
+	case "queue":
+		err = runQueue(os.Args[2:])
+	case "skip":
+		err = runSkip(os.Args[2:])
+	case "caption":
+		err = runCaption(os.Args[2:])
+	case "logs":
+		err = runLogs(os.Args[2:])
+	case "autostart":
+		err = runAutostart(os.Args[2:])
+	case "daemon":
+		stop() // the daemon handles its own signals
+		err = runDaemon(os.Args[2:])
 	case "version", "--version", "-version", "-v":
 		fmt.Printf("bowwowstream %s\n", version)
 	case "help", "-h", "--help":
@@ -74,8 +103,11 @@ func main() {
 	}
 }
 
+// logTime is the time format of log lines; the daemon, whose log is kept, adds the date.
+var logTime = "15:04:05"
+
 func logf(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "%s %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
+	fmt.Fprintf(os.Stderr, "%s %s\n", time.Now().Format(logTime), fmt.Sprintf(format, args...))
 }
 
 // parseInterleaved lets the URL come before, between or after the options.
@@ -154,7 +186,7 @@ func runStream(ctx context.Context, args []string) error {
 	var d dialFlags
 	d.register(fs)
 	var (
-		input       = fs.String("i", "", "input file or URL for ffmpeg (also the first argument that is not the server URL)")
+		input       = fs.String("i", "", "input file or URL for ffmpeg (also the first argument that is not the server URL); - reads it from stdin")
 		loop        = fs.Bool("loop", false, "play the input again from the start when it ends")
 		noRe        = fs.Bool("live-input", false, "the input is already live (a camera, another stream): read it as fast as it comes, without -re")
 		testPattern = fs.Bool("test-pattern", false, "stream a test card and a 440 Hz tone")
@@ -177,7 +209,10 @@ func runStream(ctx context.Context, args []string) error {
 		dryRun      = fs.Bool("dry-run", false, "print the ffmpeg command and the server, then stop")
 	)
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "usage: bowwowstream stream [options] [INPUT] rtmp[s]://host[:port]/app[/KEY]")
+		fmt.Fprintln(fs.Output(), "usage: bowwowstream stream [options] [INPUT] rtmp[s]://host[:port]/app[/KEY]\n\n"+
+			"INPUT is a file or URL that ffmpeg encodes; - reads it from stdin (it should have sound).\n"+
+			"--flv - instead sends FLV (H.264/AAC) from stdin as it is, without ffmpeg.\n"+
+			"For a stream that keeps going while pictures and sounds change, see bowwowstream start.")
 		fs.PrintDefaults()
 	}
 	pos, err := parseInterleaved(fs, args)
@@ -224,6 +259,9 @@ func runStream(ctx context.Context, args []string) error {
 	}
 
 	if *flvIn != "" {
+		if err := checkInputs(*flvIn); err != nil {
+			return err
+		}
 		if *dryRun {
 			fmt.Printf("send %s as it is to %s\n", *flvIn, ep.Redacted())
 			return nil
@@ -258,8 +296,20 @@ func runStream(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := checkInputs(*input, *image, *audio); err != nil {
+		return err
+	}
+	stdin := *input == "-"
+	if stdin {
+		*input = "pipe:0"
+		if *loop {
+			return errors.New("--loop cannot replay stdin")
+		}
+	}
 	in := ffmpeg.Input{Path: *input, TestPattern: *testPattern, Image: *image, Audio: *audio, Loop: *loop, Realtime: !*noRe, Text: *text}
-	if in.Path != "" {
+	if stdin {
+		set.HasAudio = true // stdin cannot be looked at first
+	} else if in.Path != "" {
 		has, ok := ffmpeg.ProbeAudio(ctx, bin, in.Path)
 		set.HasAudio = has || !ok // when unsure, use the file's audio; ffmpeg says so if it has none
 	}
@@ -272,13 +322,33 @@ func runStream(ctx context.Context, args []string) error {
 		fmt.Printf("| bowwowstream -> %s (transport %s)\n", ep.Redacted(), d.transport)
 		return nil
 	}
-	return streamWithFFmpeg(ctx, bin, fargs, cfg)
+	return streamWithFFmpeg(ctx, bin, fargs, cfg, stdin)
 }
 
-func streamWithFFmpeg(ctx context.Context, bin string, args []string, cfg publish.Config) error {
+// checkInputs refuses files that are not there before anything starts, also for --dry-run.
+func checkInputs(files ...string) error {
+	for _, f := range files {
+		if f == "" || f == "-" || strings.Contains(f, "://") || strings.HasPrefix(f, "pipe:") {
+			continue
+		}
+		fi, err := os.Stat(f)
+		if err != nil {
+			return fmt.Errorf("the input %s: %w", f, errors.Unwrap(err))
+		}
+		if fi.IsDir() {
+			return fmt.Errorf("the input %s is a directory", f)
+		}
+	}
+	return nil
+}
+
+func streamWithFFmpeg(ctx context.Context, bin string, args []string, cfg publish.Config, stdin bool) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, bin, args...)
+	if stdin {
+		cmd.Stdin = os.Stdin
+	}
 	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 	cmd.WaitDelay = 5 * time.Second
 	stdout, err := cmd.StdoutPipe()
@@ -293,29 +363,43 @@ func streamWithFFmpeg(ctx context.Context, bin string, args []string, cfg publis
 		return fmt.Errorf("starting ffmpeg: %w", err)
 	}
 	logf("encoding with %s (pid %d) for %s", bin, cmd.Process.Pid, cfg.Endpoint.Redacted())
+	var lastLine string
+	logged := make(chan struct{})
 	go func() {
+		defer close(logged)
 		s := bufio.NewScanner(stderr)
 		s.Buffer(make([]byte, 64<<10), 1<<20)
 		for s.Scan() {
 			if line := strings.TrimSpace(s.Text()); line != "" {
 				logf("ffmpeg: %s", line)
+				lastLine = line
 			}
 		}
 	}()
 	perr := publish.Run(runCtx, stdout, cfg)
-	cancel()
-	// Unblock ffmpeg if it is still writing.
-	go io.Copy(io.Discard, stdout)
+	if perr != nil && !errors.Is(perr, publish.ErrNothing) || ctx.Err() != nil {
+		// Stop ffmpeg: the connection failed, or we were told to stop. Otherwise ffmpeg has ended by itself.
+		cancel()
+		go io.Copy(io.Discard, stdout) // unblock ffmpeg if it is still writing
+	}
 	werr := cmd.Wait()
+	<-logged
+	if ctx.Err() != nil {
+		logf("stream ended")
+		return nil // stopped by a signal or --duration
+	}
+	if perr != nil && !errors.Is(perr, publish.ErrNothing) {
+		return perr // ffmpeg was stopped because of it
+	}
+	if werr != nil {
+		msg := fmt.Sprintf("ffmpeg failed (%v)", werr)
+		if lastLine != "" {
+			msg += ": " + lastLine
+		}
+		return errors.New(msg)
+	}
 	if perr != nil {
 		return perr
-	}
-	if werr != nil && ctx.Err() == nil {
-		var ee *exec.ExitError
-		if errors.As(werr, &ee) && runCtx.Err() != nil {
-			return nil // stopped by us after the stream ended
-		}
-		return fmt.Errorf("ffmpeg: %w", werr)
 	}
 	logf("stream ended")
 	return nil

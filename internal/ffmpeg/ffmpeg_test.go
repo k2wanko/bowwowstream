@@ -65,3 +65,28 @@ func TestParseX264CPU(t *testing.T) {
 		t.Error("ParseX264CPU found a line that is not there")
 	}
 }
+
+func TestLiveArgs(t *testing.T) {
+	low, _ := FindPreset("low")
+	args := LiveArgs(Settings{Preset: low, Threads: 1}, "/s/caption's.txt", "/f/Noto.ttf")
+	line := strings.Join(args, " ")
+	for _, w := range []string{
+		"-f rawvideo -pix_fmt yuv420p -video_size 854x480 -framerate 30 -i pipe:3",
+		"-f s16le -ar 48000 -ch_layout stereo -i pipe:4",
+		"-map 0:v:0 -map 1:a:0",
+		`textfile='/s/caption'\''s.txt':reload=1:expansion=none`,
+		"fontfile='/f/Noto.ttf'",
+		"-f flv pipe:1",
+	} {
+		if !strings.Contains(line, w) {
+			t.Errorf("%q is not in\n%s", w, line)
+		}
+	}
+	plain := strings.Join(LiveArgs(Settings{Preset: low}, "", ""), " ")
+	if strings.Contains(plain, "drawtext") {
+		t.Errorf("drawtext without a caption file:\n%s", plain)
+	}
+	if got := FrameSize(854, 480); got != 854*480*3/2 {
+		t.Errorf("FrameSize = %d", got)
+	}
+}

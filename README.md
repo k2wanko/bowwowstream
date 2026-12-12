@@ -9,6 +9,7 @@ CPU が少なく、GPU も画面もなく、外への通信が絞られた Linux
 - **絞られたネットワークを通ります。** 直接の TCP 接続と、HTTP プロキシの CONNECT トンネルの両方を使えます。`auto` ではプロキシが設定されていればそちらを先に試します。
 - **切れてもつなぎ直します。** 接続が切れると、ストリームの情報とデコーダの設定を送り直し、次のキーフレームから配信を再開します。
 - **配信キーを表に出しません。** キーはファイルか環境変数から読めます。ログには `ab****yz` のように伏せて出します。
+- **常駐して、VM が入れ替わっても戻ります。** `start` で裏で配信を続け、画像・字幕・音声(WAV など)をコマンドで差し替えます。エンコーダは1本のままなので、差し替えても配信は切れません。設定はホームに残し、`resume` か `~/.bashrc`・`~/.profile` の数行で新しい VM でも再開します。
 - **`doctor` で詰まる場所がわかります。** CPU(AVX-512 を x264 が使っているかを含む)、ffmpeg、DNS、直接接続、プロキシ、TLS、RTMP の接続までを順に試し、何を許可すればよいかを示します。キーは送りません。
 
 > エージェントへ:このリポジトリを渡されて配信を頼まれたら、[skills/bowwowstream/SKILL.md](skills/bowwowstream/SKILL.md) を読み、その手順に従ってください。
@@ -45,6 +46,17 @@ bowwowstream stream --image cover.png --audio radio.mp3 --loop --key-file ~/.you
 ffmpeg -re -i in.mp4 -c:v libx264 -preset veryfast -g 60 -c:a aac -f flv - | bowwowstream stream --flv - rtmp://live.twitch.tv/app/KEY
 ```
 
+### 常駐配信(エージェントから操作する)
+
+```sh
+bowwowstream start --preset low --key-file ~/.youtube.key rtmps://a.rtmps.youtube.com/live2
+bowwowstream image cover.png          # 画像を差し替える(最初は黒)
+bowwowstream caption "今日のテーマ"    # 下に字幕を出す。--clear で消す
+bowwowstream play talk-001.wav bgm.mp3 # 音声をキューに積む(空のあいだは無音)
+bowwowstream status                    # 状態、速度、表示中の画像、再生中の音声、キュー
+bowwowstream stop
+```
+
 URL の最後の要素を配信キーとして扱います(`rtmp://host/app/KEY`)。`--key-file` か `BOWWOW_STREAM_KEY` を使うと、URL はキーなしで書けます。`--dry-run` で実行される ffmpeg のコマンドを確かめられます。
 
 ## Muse で使う
@@ -61,13 +73,25 @@ RTMP と RTMPS は Muse では「HTTP 以外の TCP 接続」なので、事前�
 
 - CPU は1〜2個分、GPU はありません。既定の `medium`(720p30)か、重ければ `low`(480p30)を使います。
 - UDP は通らないので、SRT や WebRTC は使えません。
-- VM が入れ替わると残るのは `/home/hatch` だけで、配信も止まります。キーやログはそこに置きます。
+- VM が入れ替わると残るのは `/home/hatch` だけで、配信も止まります。常駐配信の設定・画像・キューは `~/.local/state/bowwowstream/` に残るので、`bowwowstream resume` で同じ状態から再開します。
+- Muse には systemd がありません。`start` が `~/.bashrc` と `~/.profile` に再開の数行を足しますが、効くのはシェルがそれを読んだときです。SKILL.md ではエージェントがセッションの最初に `resume` を実行します。
+- 字幕を日本語で出すには、日本語の入ったフォントファイルを `--font` で渡します。Muse の ffmpeg が使う既定のフォントには日本語がありません。
 
 ## コマンド
 
 | コマンド | 内容 |
 |---|---|
-| `bowwowstream stream [options] [入力] rtmp[s]://host/app[/KEY]` | ffmpeg でエンコードして配信する |
+| `bowwowstream start [options] rtmp[s]://host/app` | 常駐配信を始める(設定は保存され、以後は `start` だけで同じ配信) |
+| `bowwowstream stop` | 常駐配信を止め、再開もしない |
+| `bowwowstream status [--json]` | 状態。止まっているべきでないのに動いていなければ終了コード 3 |
+| `bowwowstream image FILE` / `--clear` | 表示する画像を差し替える |
+| `bowwowstream caption TEXT` / `--clear` | 字幕を差し替える |
+| `bowwowstream play FILE...` | 音声をキューの最後に積む |
+| `bowwowstream queue [clear]` / `skip` | キューを見る・空にする / 再生中の音声を飛ばす |
+| `bowwowstream logs [-n 50] [-f]` | 常駐配信のログ |
+| `bowwowstream resume [--quiet]` | 動いているべきなのに止まっていれば再開する |
+| `bowwowstream autostart on\|off` | `~/.bashrc` と `~/.profile` の再開の数行を足す・消す |
+| `bowwowstream stream [options] [入力] rtmp[s]://host/app[/KEY]` | 前面で1回だけ配信する(ファイル、テスト映像など) |
 | `bowwowstream doctor [rtmp[s]://host/app]` | マシン、ffmpeg、配信先までの経路を確かめる |
 | `bowwowstream presets` | プリセットの一覧 |
 | `bowwowstream update` | 最新のリリースに更新する |
@@ -81,6 +105,7 @@ RTMP と RTMPS は Muse では「HTTP 以外の TCP 接続」なので、事前�
 | `--loop` | 入力の最後まで来たら最初から流す |
 | `--live-input` | 入力がすでにライブ(カメラや別の配信)のとき。`-re` を付けない |
 | `--text TEXT` | 映像の左下に文字を重ねる(ffmpeg の drawtext とフォントが要る) |
+| `-`(入力として) | 標準入力を ffmpeg に読ませる(形式は ffmpeg が判定) |
 | `--flv FILE\|-` | ffmpeg を使わず、H.264/AAC の FLV をそのまま送る |
 | `--preset low\|medium\|high\|copy` | 画質の目安。`copy` は再エンコードしない |
 | `--size WxH` `--fps N` `--video-bitrate K` `--audio-bitrate K` `--x264-preset P` `--threads N` | プリセットの値を上書きする |
@@ -91,7 +116,7 @@ RTMP と RTMPS は Muse では「HTTP 以外の TCP 接続」なので、事前�
 | `--retries N` | 切れたあと続けてつなぎ直す回数。既定の -1 は無制限 |
 | `--duration 30m` | この時間で配信を終える |
 | `--stats 10s` | ビットレートと速度をログに出す間隔 |
-| `--dry-run` | ffmpeg のコマンドと配信先を表示して終わる |
+| `--dry-run` | ffmpeg のコマンドと配信先を表示して終わる(入力ファイルがなければエラー) |
 
 ### プリセット
 
@@ -106,6 +131,8 @@ RTMP と RTMPS は Muse では「HTTP 以外の TCP 接続」なので、事前�
 
 ログの `speed` が 1.0x を下回り続けるときは、エンコードが追いついていません。bowwowstream が警告を出すので、`--preset low` や `--fps 24` に下げてください。参考までに、Intel Xeon 2.1 GHz の1コアに限ったテスト映像では、`low` も `medium` も 1.00x を保ちました。実際の映像は動きが多いぶん重くなります。
 
+配信キーが違うと、YouTube は publish のあと接続を切ります。bowwowstream はこれをキーの誤りとして扱い、つなぎ直さずに「キーを確かめてください」と出して終了コード 1 で終わります。ffmpeg が入力を開けずに終わったときも終了コード 1 で、ffmpeg の最後のエラーを表示します。
+
 ## 仕組み
 
 ```
@@ -115,19 +142,23 @@ RTMP と RTMPS は Muse では「HTTP 以外の TCP 接続」なので、事前�
                                     ・切断時の再接続とキーフレーム待ち
 ```
 
+常駐配信では、bowwowstream が画像を1枚の生フレームに、音声を 48 kHz の PCM にほかの ffmpeg で変換し、実時間に合わせて1本のエンコーダ(ffmpeg)のパイプに書き込みます。画像や音声を替えても、エンコーダと RTMP の接続はそのままです。
+
 RTMP の送信は外部ライブラリを使わずに実装しています(ハンドシェイク、チャンク、AMF0、connect・releaseStream・FCPublish・createStream・publish、Ping への応答、受信確認)。配信ソフトと同じ手順なので、YouTube、Twitch、Facebook、nginx-rtmp などの一般的な取り込みサーバーにつながる想定です。
 
 ## 制限
 
 - 送信だけで、RTMP の受信(サーバー)はしません。
 - 映像は H.264(Enhanced RTMP の HEVC などは `copy` で通しますが、受け側次第です)、音声は AAC です。
-- 1つのプロセスで1つの配信先です。複数に送るときはプロセスを分けます。
+- 1つのプロセスで1つの配信先です。複数に送るときはプロセスを分けます。常駐配信は1つのマシン(状態ディレクトリ)に1つです。
+- 常駐配信が流せるのは静止画と音声です。動画ファイルは `stream` で流します。
 
 ## 開発
 
 ```sh
 go test ./...            # 単体テスト(テスト用の RTMP サーバーへの送信と再接続を含む)
 sh scripts/e2e.sh        # ffmpeg を RTMP サーバーにして、テスト映像を送って確かめる
+sh scripts/e2e-live.sh   # 常駐配信を始め、画像・字幕・音声を差し替えて止め、届いたものを確かめる
 ```
 
 `vX.Y.Z` のタグを push すると、CI が x64 と arm64 の tar.gz と `SHA256SUMS` をリリースに載せます。`install.sh` は最新のリリースを入れます。公開したタグは動かさないでください。

@@ -26,6 +26,23 @@ type Config struct {
 	StatsEvery time.Duration
 	// Logf receives progress lines.
 	Logf func(format string, args ...any)
+	// Event, when set, is told what happens to the connection, for a status display.
+	Event func(Event)
+}
+
+// Event is a change in the connection, or a line of statistics.
+type Event struct {
+	Kind  string // "publishing", "retrying", "broken" or "stats"
+	Route string // with "publishing": how the server was reached
+	Err   error  // with "retrying" and "broken"
+	Kbps  float64
+	Speed float64
+}
+
+func (p *publisher) event(e Event) {
+	if p.cfg.Event != nil {
+		p.cfg.Event(e)
+	}
 }
 
 // Run reads FLV from src and publishes it until src ends, ctx is done, or the connection cannot be made again.
@@ -59,6 +76,12 @@ func Run(ctx context.Context, src io.Reader, cfg Config) error {
 
 	p := &publisher{cfg: cfg, tags: tags}
 	err := p.run(ctx)
+	if errors.Is(err, errNothing) {
+		if rerr := <-readErr; rerr != nil && !errors.Is(rerr, context.Canceled) {
+			return rerr
+		}
+		return err
+	}
 	if err == nil || errors.Is(err, errSourceEnded) {
 		select {
 		case rerr := <-readErr:
@@ -75,6 +98,11 @@ func Run(ctx context.Context, src io.Reader, cfg Config) error {
 }
 
 var errSourceEnded = errors.New("the input ended")
+
+// ErrNothing is returned when the input ended before it gave anything to send, as when ffmpeg cannot open it.
+var ErrNothing = errors.New("the input ended before anything was encoded")
+
+var errNothing = ErrNothing
 
 type publisher struct {
 	cfg     Config
@@ -101,7 +129,7 @@ func (p *publisher) run(ctx context.Context) error {
 		return nil
 	case t, ok := <-p.tags:
 		if !ok {
-			return errSourceEnded
+			return errNothing
 		}
 		p.pending = t
 	}
@@ -115,7 +143,7 @@ func (p *publisher) run(ctx context.Context) error {
 			var se *rtmp.StatusError
 			if errors.As(err, &se) && !p.streamed {
 				// The server said no (a wrong key, say); trying again will not change its mind.
-				return err
+				return fmt.Errorf("%w\n  -> %s", err, rtmp.Hint)
 			}
 			failures++
 			limit := p.cfg.Retries
@@ -127,6 +155,7 @@ func (p *publisher) run(ctx context.Context) error {
 			}
 			wait := backoff(failures)
 			p.cfg.Logf("connecting failed (%v); trying again in %s", err, wait)
+			p.event(Event{Kind: "retrying", Err: err})
 			if err := p.drainFor(ctx, wait); err != nil {
 				return err
 			}
@@ -146,6 +175,7 @@ func (p *publisher) run(ctx context.Context) error {
 			return fmt.Errorf("the connection broke: %w", err)
 		}
 		p.cfg.Logf("the connection broke (%v); reconnecting", err)
+		p.event(Event{Kind: "broken", Err: err})
 		if err := p.drainFor(ctx, time.Second); err != nil {
 			return err
 		}
@@ -217,6 +247,7 @@ func (p *publisher) open(ctx context.Context) (*rtmp.Conn, error) {
 		return nil, err
 	}
 	p.cfg.Logf("publishing to %s %s", e.Redacted(), route)
+	p.event(Event{Kind: "publishing", Route: route.String()})
 	return conn, nil
 }
 
@@ -323,6 +354,7 @@ func (p *publisher) stats(bytes uint64) {
 	speed := float64(p.lastMedia-p.statMedia) / 1000 / dt
 	media := time.Duration(p.lastMedia) * time.Millisecond
 	p.cfg.Logf("streaming: %s sent, %.0f kbps, speed %.2fx", media.Truncate(time.Second), kbps, speed)
+	p.event(Event{Kind: "stats", Kbps: kbps, Speed: speed})
 	if speed < 0.9 && p.lastMedia > 0 && p.statMedia > 0 {
 		if !p.slowWarn {
 			p.cfg.Logf("the encoder is slower than real time, so viewers will see stalls: try --preset low, a lower --fps, or --x264-preset ultrafast")

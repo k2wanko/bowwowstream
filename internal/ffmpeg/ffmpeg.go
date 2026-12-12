@@ -219,12 +219,7 @@ func DefaultThreads() int {
 // Args builds ffmpeg's arguments: the input, then H.264 and AAC in FLV on stdout.
 func Args(in Input, s Settings) ([]string, error) {
 	p := s.Preset
-	w, h, fps := pick(s.Width, p.Width), pick(s.Height, p.Height), pick(s.FPS, p.FPS)
-	vk, ak := pick(s.VideoKbps, p.VideoKbps), pick(s.AudioKbps, p.AudioKbps)
-	x264 := p.X264Preset
-	if s.X264Preset != "" {
-		x264 = s.X264Preset
-	}
+	w, h, fps, vk, ak, x264 := s.Resolve()
 	args := []string{"-hide_banner", "-nostdin", "-loglevel", "warning", "-nostats"}
 
 	addSilence := false
@@ -289,18 +284,8 @@ func Args(in Input, s Settings) ([]string, error) {
 		if in.Text != "" {
 			vf += ",drawtext=text='" + escapeDrawtext(in.Text) + "':x=24:y=h-th-24:fontsize=h/18:fontcolor=white:box=1:boxcolor=black@0.5:boxborderw=8"
 		}
-		gop := fps * 2 // a keyframe every 2 seconds, as YouTube and Twitch ask
-		threads := s.Threads
-		if threads <= 0 {
-			threads = DefaultThreads()
-		}
-		args = append(args,
-			"-vf", vf,
-			"-c:v", "libx264", "-preset", x264, "-tune", "zerolatency", "-profile:v", "main",
-			"-b:v", fmt.Sprintf("%dk", vk), "-maxrate", fmt.Sprintf("%dk", vk), "-bufsize", fmt.Sprintf("%dk", vk*2),
-			"-g", strconv.Itoa(gop), "-keyint_min", strconv.Itoa(gop), "-sc_threshold", "0",
-			"-threads", strconv.Itoa(threads),
-			"-c:a", "aac", "-b:a", fmt.Sprintf("%dk", ak), "-ar", "48000", "-ac", "2")
+		args = append(args, "-vf", vf)
+		args = append(args, encodeArgs(s.Threads, fps, vk, ak, x264)...)
 	}
 	// End with the file when silence or a looped still would otherwise go on for ever.
 	if (in.Path != "" && addSilence) || (in.Image != "" && in.Audio != "") {
@@ -309,6 +294,84 @@ func Args(in Input, s Settings) ([]string, error) {
 	args = append(args, s.Extra...)
 	args = append(args, "-flvflags", "no_duration_filesize", "-f", "flv", "pipe:1")
 	return args, nil
+}
+
+// encodeArgs are the H.264 and AAC settings every encoding uses.
+func encodeArgs(threads, fps, vk, ak int, x264 string) []string {
+	gop := fps * 2 // a keyframe every 2 seconds, as YouTube and Twitch ask
+	if threads <= 0 {
+		threads = DefaultThreads()
+	}
+	return []string{
+		"-c:v", "libx264", "-preset", x264, "-tune", "zerolatency", "-profile:v", "main",
+		"-b:v", fmt.Sprintf("%dk", vk), "-maxrate", fmt.Sprintf("%dk", vk), "-bufsize", fmt.Sprintf("%dk", vk*2),
+		"-g", strconv.Itoa(gop), "-keyint_min", strconv.Itoa(gop), "-sc_threshold", "0",
+		"-threads", strconv.Itoa(threads),
+		"-c:a", "aac", "-b:a", fmt.Sprintf("%dk", ak), "-ar", "48000", "-ac", "2",
+	}
+}
+
+// Resolve applies the overrides in s to its preset.
+func (s Settings) Resolve() (w, h, fps, vk, ak int, x264 string) {
+	p := s.Preset
+	w, h, fps = pick(s.Width, p.Width), pick(s.Height, p.Height), pick(s.FPS, p.FPS)
+	vk, ak = pick(s.VideoKbps, p.VideoKbps), pick(s.AudioKbps, p.AudioKbps)
+	x264 = p.X264Preset
+	if s.X264Preset != "" {
+		x264 = s.X264Preset
+	}
+	return
+}
+
+// Raw formats of the live encoder's inputs.
+const (
+	PCMRate     = 48000
+	PCMChannels = 2
+)
+
+// FrameSize is the size of one raw yuv420p picture.
+func FrameSize(w, h int) int { return w * h * 3 / 2 }
+
+// LiveArgs encode raw yuv420p pictures read from file descriptor 3 and s16le 48 kHz stereo read from file
+// descriptor 4, which the caller writes at their real-time pace, into FLV on stdout. One encoder runs for as long
+// as the stream, so that the picture and the sound can change without the server seeing the stream end.
+// captionFile, when set, is drawn over the picture and read again every frame; fontFile may name its font.
+func LiveArgs(s Settings, captionFile, fontFile string) []string {
+	w, h, fps, vk, ak, x264 := s.Resolve()
+	args := []string{"-hide_banner", "-nostdin", "-loglevel", "warning", "-nostats",
+		"-thread_queue_size", "64", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-video_size", fmt.Sprintf("%dx%d", w, h),
+		"-framerate", strconv.Itoa(fps), "-i", "pipe:3",
+		"-thread_queue_size", "64", "-f", "s16le", "-ar", strconv.Itoa(PCMRate), "-ch_layout", "stereo", "-i", "pipe:4",
+		"-map", "0:v:0", "-map", "1:a:0"}
+	if captionFile != "" {
+		font := ""
+		if fontFile != "" {
+			font = "fontfile='" + escapeFilterValue(fontFile) + "':"
+		}
+		args = append(args, "-vf", "drawtext="+font+"textfile='"+escapeFilterValue(captionFile)+"':reload=1:expansion=none"+
+			":x=(w-tw)/2:y=h-th-h/12:fontsize=h/16:fontcolor=white:box=1:boxcolor=black@0.55:boxborderw=12")
+	}
+	args = append(args, encodeArgs(s.Threads, fps, vk, ak, x264)...)
+	return append(args, "-flvflags", "no_duration_filesize", "-f", "flv", "pipe:1")
+}
+
+// FrameArgs decode the first picture of file into one raw yuv420p frame of w by h on stdout, fitted and
+// letterboxed.
+func FrameArgs(file string, w, h int) []string {
+	return []string{"-hide_banner", "-nostdin", "-loglevel", "error", "-i", file, "-frames:v", "1",
+		"-vf", fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,format=yuv420p", w, h, w, h),
+		"-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"}
+}
+
+// PCMArgs decode the sound of file into s16le 48 kHz stereo on stdout, as fast as it is read.
+func PCMArgs(file string) []string {
+	return []string{"-hide_banner", "-nostdin", "-loglevel", "error", "-i", file, "-vn",
+		"-f", "s16le", "-ar", strconv.Itoa(PCMRate), "-ac", strconv.Itoa(PCMChannels), "pipe:1"}
+}
+
+// escapeFilterValue quotes a path for a filter option written inside single quotes.
+func escapeFilterValue(s string) string {
+	return strings.ReplaceAll(s, `'`, `'\''`)
 }
 
 func pick(v, def int) int {

@@ -12,6 +12,9 @@ target is the VM of [Muse](https://muse.ai/).
   `NO_PROXY`, `--proxy`), with TLS for RTMPS.
 - **Reconnects:** after a break it sends the metadata and decoder configuration again and resumes at a keyframe.
 - **Keeps the key out of sight:** `--key-file` or `BOWWOW_STREAM_KEY`; logs mask it.
+- **Runs in the background and comes back:** `start` keeps one encoder streaming while you swap the picture, the
+  caption and queued sounds (WAV, MP3...) from the command line, without reconnecting. Its state lives in the home
+  directory, so `resume`, or the lines it adds to `~/.bashrc` and `~/.profile`, start it again in a new VM.
 - **`doctor`** checks the CPU (including whether x264 uses AVX-512), ffmpeg, DNS, the direct path, the proxy, TLS and RTMP connect, and says what to allow.
   It never sends the key.
 
@@ -37,6 +40,20 @@ bowwowstream stream --image cover.png --audio radio.mp3 --loop --key-file ~/.you
 ffmpeg -re -i in.mp4 -c:v libx264 -g 60 -c:a aac -f flv - | bowwowstream stream --flv - rtmp://live.twitch.tv/app/KEY
 ```
 
+The background stream:
+
+```sh
+bowwowstream start --preset low --key-file ~/.youtube.key rtmps://a.rtmps.youtube.com/live2
+bowwowstream image cover.png           # black until a picture is set
+bowwowstream caption "Today's topic"   # --clear removes it; --font FILE on start for other scripts
+bowwowstream play talk-001.wav bgm.mp3  # queued; silence while the queue is empty
+bowwowstream status                     # exit status 3 when it should be running and is not
+bowwowstream queue | queue clear | skip | logs -f | resume | autostart off | stop
+```
+
+A wrong stream key makes YouTube hang up after publish; bowwowstream reports that as a key problem, does not retry,
+and exits 1. It also exits 1 when ffmpeg cannot open the input, with ffmpeg's last error.
+
 `bowwowstream stream -h` lists every option; `bowwowstream presets` the presets (low 480p30, medium 720p30, high
 1080p30, copy).
 
@@ -44,4 +61,6 @@ ffmpeg -re -i in.mp4 -c:v libx264 -g 60 -c:a aac -f flv - | bowwowstream stream 
 
 RTMP and RTMPS are non-HTTP TCP on Muse. In Settings > Permissions, set **Other TCP connections** from Deny to Ask,
 then approve the ingest's card with **Always allow**. UDP does not leave the VM, so SRT and WebRTC are out. Only
-`/home/hatch` survives a replaced VM. See [docs/muse.md](docs/muse.md) (in Japanese) for the research and sources.
+`/home/hatch` survives a replaced VM; the background stream keeps its state in `~/.local/state/bowwowstream/`.
+Muse has no systemd, so `resume` runs when a shell reads `~/.bashrc` or `~/.profile`, and the skill has the agent
+run it at the start of each session. Muse's default font has no Japanese; pass `--font` for Japanese captions. See [docs/muse.md](docs/muse.md) (in Japanese) for the research and sources.

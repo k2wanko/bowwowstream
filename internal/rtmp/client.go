@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/k2wanko/bowwowstream/internal/amf"
@@ -44,6 +45,9 @@ type StatusError struct {
 	Code        string
 	Description string
 }
+
+// Hint says what to check when the server refuses to let us publish.
+const Hint = "check the stream key (--key-file or BOWWOW_STREAM_KEY) and that the stream is set up on the service; trying again will not help"
 
 func (e *StatusError) Error() string {
 	if e.Description != "" {
@@ -168,6 +172,11 @@ func (c *Conn) Publish(ctx context.Context, t Target) error {
 	for {
 		m, err := c.readControl()
 		if err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) {
+				// YouTube and many others refuse a stream key by hanging up here, without a word.
+				return &StatusError{Command: "publish", Code: "closed",
+					Description: "the server hung up instead of starting the stream, which is how YouTube and most services refuse a wrong or expired stream key"}
+			}
 			return err
 		}
 		if m == nil {
