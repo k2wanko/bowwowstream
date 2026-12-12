@@ -72,9 +72,85 @@ func machine(r *report) {
 	if total, avail, ok := meminfo(); ok {
 		r.info("memory: %.1f GiB total, %.1f GiB available", total, avail)
 	}
+	if model, flags, ok := cpuinfo(); ok {
+		if model != "" {
+			r.info("CPU: %s", model)
+		}
+		if runtime.GOARCH == "amd64" {
+			r.info("SIMD the VM shows: %s", describeSIMD(flags))
+		}
+	}
 	if fi, err := os.Stat("/home/hatch"); err == nil && fi.IsDir() {
 		r.info("this looks like a Muse VM: only /home/hatch survives a replaced VM; keep stream keys there (chmod 600)")
 	}
+}
+
+// cpuinfo reads the first CPU's model name and feature flags from /proc/cpuinfo.
+func cpuinfo() (model string, flags map[string]bool, ok bool) {
+	b, err := os.ReadFile("/proc/cpuinfo")
+	if err != nil {
+		return "", nil, false
+	}
+	model, flags = parseCPUInfo(string(b))
+	return model, flags, true
+}
+
+func parseCPUInfo(s string) (model string, flags map[string]bool) {
+	flags = map[string]bool{}
+	gotFlags := false
+	for _, line := range strings.Split(s, "\n") {
+		key, val, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		switch strings.TrimSpace(key) {
+		case "model name":
+			if model == "" {
+				model = strings.TrimSpace(val)
+			}
+		case "flags":
+			if !gotFlags {
+				gotFlags = true
+				for _, f := range strings.Fields(val) {
+					flags[f] = true
+				}
+			}
+		}
+	}
+	return model, flags
+}
+
+// avx512Parts are the AVX-512 subsets that video encoders use; x264 needs F, CD, BW, DQ and VL.
+var avx512Parts = []string{"f", "cd", "bw", "dq", "vl", "_vnni", "ifma", "vbmi", "_vbmi2", "_bitalg", "_vpopcntdq", "_bf16"}
+
+// hasAVX512 is whether the CPU has every subset x264's AVX-512 code needs.
+func hasAVX512(flags map[string]bool) bool {
+	for _, p := range []string{"f", "cd", "bw", "dq", "vl"} {
+		if !flags["avx512"+p] {
+			return false
+		}
+	}
+	return true
+}
+
+func describeSIMD(flags map[string]bool) string {
+	var parts []string
+	if flags["avx2"] {
+		parts = append(parts, "AVX2")
+	}
+	var sub []string
+	for _, p := range avx512Parts {
+		if flags["avx512"+p] {
+			sub = append(sub, strings.TrimPrefix(p, "_"))
+		}
+	}
+	switch {
+	case len(sub) == 0:
+		parts = append(parts, "no AVX-512")
+	default:
+		parts = append(parts, "AVX-512 ("+strings.Join(sub, " ")+")")
+	}
+	return strings.Join(parts, ", ")
 }
 
 func cpuQuota() float64 {
@@ -133,6 +209,9 @@ func encoder(ctx context.Context, r *report, explicit string) {
 	for _, enc := range []string{"libx264", "aac"} {
 		if ffmpeg.HasEncoder(ctx, path, enc) {
 			r.ok("encoder %s", enc)
+			if enc == "libx264" {
+				x264CPU(ctx, r, path)
+			}
 		} else {
 			r.ng("encoder %s is missing; only --preset copy works with this ffmpeg", enc)
 		}
@@ -298,4 +377,33 @@ func tlsVersion(v uint16) string {
 		return "1.2"
 	}
 	return fmt.Sprintf("0x%04x", v)
+}
+
+// x264CPU shows which CPU features x264 really uses, so that whether it uses AVX-512 is plain to see.
+func x264CPU(ctx context.Context, r *report, path string) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	caps, err := ffmpeg.X264CPU(ctx, path)
+	if err != nil {
+		r.info("could not tell which CPU features x264 uses: %v", err)
+		return
+	}
+	r.info("x264 uses: %s", caps)
+	cpuHas := false
+	if _, flags, ok := cpuinfo(); ok {
+		cpuHas = hasAVX512(flags)
+	}
+	usesAVX512 := strings.Contains(caps, "AVX512")
+	switch {
+	case caps == "none!" || caps == "":
+		r.warn("x264 in this ffmpeg was built without its assembly, so it encodes several times slower")
+		r.hint("use an ffmpeg whose x264 has assembly, such as Ubuntu's package or a static build")
+	case usesAVX512:
+		r.ok("x264 uses AVX-512")
+	case cpuHas:
+		r.info("the CPU has AVX-512, but this ffmpeg's x264 does not use it (an older x264, or built without it)")
+		r.hint("AVX-512 makes x264 only a few percent faster; a faster --preset or a smaller --size helps far more")
+	case runtime.GOARCH == "amd64":
+		r.info("this VM does not show AVX-512, so x264 uses AVX2 at best")
+	}
 }

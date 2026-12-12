@@ -135,6 +135,33 @@ func HasEncoder(ctx context.Context, ffmpeg, name string) bool {
 	return false
 }
 
+// X264CPU encodes one small frame with libx264 and returns the CPU features x264 says it uses, such as
+// "MMX2 SSE2Fast SSSE3 SSE4.2 AVX FMA3 BMI2 AVX2 AVX512". It is "none!" when x264 was built without its assembly.
+func X264CPU(ctx context.Context, ffmpeg string) (string, error) {
+	cmd := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "info",
+		"-f", "lavfi", "-i", "testsrc2=s=320x240:r=30", "-frames:v", "1",
+		"-c:v", "libx264", "-preset", "superfast", "-f", "null", "-")
+	out, err := cmd.CombinedOutput()
+	if caps, ok := ParseX264CPU(string(out)); ok {
+		return caps, nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("test encode failed: %v", err)
+	}
+	return "", errors.New("x264 did not say which CPU features it uses")
+}
+
+// ParseX264CPU finds x264's "using cpu capabilities:" line in ffmpeg's log.
+func ParseX264CPU(log string) (string, bool) {
+	const marker = "using cpu capabilities:"
+	for _, line := range strings.Split(log, "\n") {
+		if _, after, ok := strings.Cut(line, marker); ok {
+			return strings.TrimSpace(after), true
+		}
+	}
+	return "", false
+}
+
 // HasFilter reports whether ffmpeg lists the filter.
 func HasFilter(ctx context.Context, ffmpeg, name string) bool {
 	out, err := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-filters").Output()

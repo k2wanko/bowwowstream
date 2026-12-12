@@ -12,7 +12,7 @@ target is the VM of [Muse](https://muse.ai/).
   `NO_PROXY`, `--proxy`), with TLS for RTMPS.
 - **Reconnects:** after a break it sends the metadata and decoder configuration again and resumes at a keyframe.
 - **Keeps the key out of sight:** `--key-file` or `BOWWOW_STREAM_KEY`; logs mask it.
-- **`doctor`** checks the CPU, ffmpeg, DNS, the direct path, the proxy, TLS and RTMP connect, and says what to allow.
+- **`doctor`** checks the CPU (including whether x264 uses AVX-512), ffmpeg, DNS, the direct path, the proxy, TLS and RTMP connect, and says what to allow.
   It never sends the key.
 
 > To an agent: if you are given this repository and asked to stream, read

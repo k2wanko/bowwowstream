@@ -26,6 +26,7 @@
 - **SRT や WebRTC(UDP)は使えません。** RTMP/RTMPS を選ぶ理由です。
 - **配信キーは Sentinel の差し替えの対象外と考えるべきです。** RTMP の中身は HTTP ではないので、本物のキーをファイルで持つ必要があります。`/home/hatch` に 600 で置きます。
 - **CPU は1〜2個分です。** 720p30 を x264 の superfast で、または 480p30 を veryfast で、が上限の目安です。GPU エンコードはできません。
+- **AVX-512 は x264 が自動で使います。** Turin(Zen 5)は AVX-512 に対応しています。x264 は実行時に CPU を調べて使うので、bowwowstream 側で指定することはありません。AVX-512 のある Xeon で測ると、AVX2 だけに制限した場合より約 4% 速い程度でした。VM がゲストに AVX-512 を見せているか、Muse の ffmpeg の x264 が使っているかは、`bowwowstream doctor` の「SIMD the VM shows」と「x264 uses」の行で確かめられます。
 - **ffmpeg はあります。** 一から作る必要があるのは送信側だけで、エンコードは ffmpeg に任せられます。ffmpeg 自身の RTMP 実装は HTTP プロキシを使えず、切断後の再接続もしないので、送信は bowwowstream が受け持ちます。
 - **配布は静的バイナリにします。** apt も npm も当てにできず、glibc の版にも依存しないようにするためです。
 - **常駐はしません。** systemd がなく、VM は入れ替わります。配信はエージェントが `nohup` で起動し、ログとプロセス ID を `/home/hatch` に置きます。

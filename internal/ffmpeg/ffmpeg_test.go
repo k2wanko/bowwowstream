@@ -52,3 +52,16 @@ func TestArgs(t *testing.T) {
 		t.Error("copy of the test pattern gave no error")
 	}
 }
+
+func TestParseX264CPU(t *testing.T) {
+	log := "Input #0, lavfi\n[libx264 @ 0x55ae63cb4a80] using cpu capabilities: MMX2 SSE2Fast AVX2 AVX512\n[libx264 @ 0x1] profile High\n"
+	if got, ok := ParseX264CPU(log); !ok || got != "MMX2 SSE2Fast AVX2 AVX512" {
+		t.Errorf("ParseX264CPU = %q, %v", got, ok)
+	}
+	if got, ok := ParseX264CPU("[libx264 @ 0x1] using cpu capabilities: none!\n"); !ok || got != "none!" {
+		t.Errorf("ParseX264CPU(none) = %q, %v", got, ok)
+	}
+	if _, ok := ParseX264CPU("nothing here\n"); ok {
+		t.Error("ParseX264CPU found a line that is not there")
+	}
+}
