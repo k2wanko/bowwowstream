@@ -1,0 +1,49 @@
+# Muse の環境で配信するための調査メモ
+
+2026年12月12日時点で公開されている記事と、Muse 上で動かすことを前提にしたリポジトリの記述をまとめたものです。Meta が仕様として公開している値ではなく、利用者が観測した値を含みます。実機での確認はまだで、`bowwowstream doctor` を Muse の VM で動かして確かめる前提です。
+
+## わかっていること
+
+| 項目 | 内容 | 出典 |
+|---|---|---|
+| OS | Ubuntu 24.04.5 LTS、カーネル 7.0、x86_64 | [1] [2] |
+| 隔離 | Cloud Hypervisor の VM の中の `systemd-nspawn` コンテナ。コード実行もファイル操作もこの中 | [1] [3] [4] |
+| CPU | AMD EPYC 9D25(Turin)。`nproc` は 2 または 4。irodori-cpu の作者は「4 vCPU だが使えるのは1.5個分ほど」と書いている | [1] [2] [3] [5] |
+| メモリ | 約 7.7 GiB、スワップなし | [1] [3] |
+| GPU | なし(推論は VM の外で動く) | [2] [3] |
+| 入っているもの | Python 3.12(`python` コマンドはない)、Node.js 24(npm はない)、git 2.43、**FFmpeg 8.1** | [1] |
+| 入っていないもの | Chromium/Firefox、sshd。apt はプロキシ越しに失敗し、パッケージは限られる | [1] [6] |
+| 永続化 | VM は入れ替わることがあり、残るのはホームディレクトリ(`/home/hatch`)だけ。使える systemd はない | [5] [6] |
+| HTTP/HTTPS | VM の外のフォワードプロキシと「Sentinel」を通る。Sentinel は宛先の IP・ポートに加え、ホスト名や HTTP の中身まで見て、許可・拒否・確認を決める | [4] |
+| HTTP 以外の TCP | 既定では拒否。設定 > アクセス許可 の「その他のTCP接続」(Other TCP connections)を Deny から Ask にすると、宛先の IP とポートごとに許可カードが出る | [1] [6] [7] |
+| DNS | 外部の DNS 問い合わせも「External DNS lookups」で許可が要る | [6] |
+| UDP | VM のゲートウェイは UDP を通さない | [6] |
+| 秘密情報 | 認証情報は VM 内の `hatch-authd` が持ち、コードには代理トークンが見える。Sentinel が通信の出口で本物に差し替える(HTTP の場合) | [4] |
+
+## 配信ツールの設計への影響
+
+- **RTMP(1935番)と RTMPS(443番)はどちらも「HTTP 以外の TCP」です。** Sentinel が HTTP として中身を読むので、RTMPS を HTTPS のプロキシに流しても通る保証はありません。確実なのは「その他のTCP接続」を Ask にして、配信先の IP:ポートを許可する方法です。許可カードは IP とポートごとなので、「常に許可」を選ばないと再接続のたびに確認が出ます。
+- **SRT や WebRTC(UDP)は使えません。** RTMP/RTMPS を選ぶ理由です。
+- **配信キーは Sentinel の差し替えの対象外と考えるべきです。** RTMP の中身は HTTP ではないので、本物のキーをファイルで持つ必要があります。`/home/hatch` に 600 で置きます。
+- **CPU は1〜2個分です。** 720p30 を x264 の superfast で、または 480p30 を veryfast で、が上限の目安です。GPU エンコードはできません。
+- **ffmpeg はあります。** 一から作る必要があるのは送信側だけで、エンコードは ffmpeg に任せられます。ffmpeg 自身の RTMP 実装は HTTP プロキシを使えず、切断後の再接続もしないので、送信は bowwowstream が受け持ちます。
+- **配布は静的バイナリにします。** apt も npm も当てにできず、glibc の版にも依存しないようにするためです。
+- **常駐はしません。** systemd がなく、VM は入れ替わります。配信はエージェントが `nohup` で起動し、ログとプロセス ID を `/home/hatch` に置きます。
+
+## まだわからないこと
+
+- 「その他のTCP接続」で許可した接続が、Sentinel の中継で遅延や帯域制限を受けるか。長時間の配信で切られないか。
+- 443番への TLS 接続が、HTTP 以外でも「Webサイト」の扱いで通るか、それとも「その他のTCP接続」の扱いになるか。
+- `HTTPS_PROXY` のような環境変数が VM 内で設定されているか(透過プロキシなら不要)。
+
+`bowwowstream doctor rtmps://配信先/app` はこれらを順に試し、通った経路を表示します。
+
+## 出典
+
+1. [Grok Bot、dots、MuseのVM構成を比較する(DevelopersIO)](https://dev.classmethod.jp/articles/shuntaka-agent-cloud-vm-survey/)
+2. [Meta Muse runs agents on AMD EPYC Turin hosts with two cores and 8GB of memory(Tom's Hardware)](https://www.tomshardware.com/pc-components/cpus/meta-muse-runs-agents-on-amd-epyc-turin-hosts-with-two-cores-and-8gb-of-memory-ai-agent-can-pass-terminal-commands-to-ubuntu-host-system)
+3. [Meta Muse cloud runtime observed resources(XenoSpectrum)](https://xenospectrum.com/en/meta-muse-cloud-runtime-observed-resources/)
+4. [How We Built Safety Into Muse(Muse 公式ブログ)](https://muse.ai/blog/security-and-safety-for-ai-agents-our-approach-with-muse)
+5. [nyosegawa/irodori-cpu](https://github.com/nyosegawa/irodori-cpu)
+6. [dahjah/muse-vm-hacks](https://github.com/dahjah/muse-vm-hacks)
+7. [LucasSwitz/musecraft](https://github.com/LucasSwitz/musecraft)

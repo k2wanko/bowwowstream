@@ -1,0 +1,133 @@
+# bowwowstream
+
+CPU が少なく、GPU も画面もなく、外への通信が絞られた Linux から RTMP/RTMPS で配信するツールです。最初の対象は [Muse](https://muse.ai/) の VM です。
+
+日本語 · [English](README.en.md)
+
+- **バイナリ1つで動きます。** Go の静的バイナリなので、glibc の版も Python も要りません。x86-64 と arm64 の Linux 向けです。
+- **エンコードは ffmpeg、送信は bowwowstream。** ffmpeg が H.264/AAC の FLV を作り、bowwowstream が RTMP の送信を受け持ちます。Muse の VM には ffmpeg が最初から入っています。
+- **絞られたネットワークを通ります。** 直接の TCP 接続と、HTTP プロキシの CONNECT トンネルの両方を使えます。`auto` ではプロキシが設定されていればそちらを先に試します。
+- **切れてもつなぎ直します。** 接続が切れると、ストリームの情報とデコーダの設定を送り直し、次のキーフレームから配信を再開します。
+- **配信キーを表に出しません。** キーはファイルか環境変数から読めます。ログには `ab****yz` のように伏せて出します。
+- **`doctor` で詰まる場所がわかります。** CPU、ffmpeg、DNS、直接接続、プロキシ、TLS、RTMP の接続までを順に試し、何を許可すればよいかを示します。キーは送りません。
+
+> エージェントへ:このリポジトリを渡されて配信を頼まれたら、[skills/bowwowstream/SKILL.md](skills/bowwowstream/SKILL.md) を読み、その手順に従ってください。
+
+## インストール
+
+Linux(x86-64 または arm64)で次を実行します。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/k2wanko/bowwowstream/main/install.sh | sh
+```
+
+`~/.local/bin/bowwowstream` から使えるようになります。もう一度実行するか `bowwowstream update` で最新版に更新します。リリースの tar.gz は `SHA256SUMS` と照合してから展開します。
+
+ソースからビルドするには Go 1.22 以降で `go build .` を実行します。
+
+## クイックスタート
+
+```sh
+# まず経路を確かめる(キーは送らない)
+bowwowstream doctor rtmps://a.rtmps.youtube.com/live2
+
+# テスト映像を1分だけ流して、配信先に映るか確かめる
+echo 'xxxx-xxxx-xxxx-xxxx' > ~/.youtube.key && chmod 600 ~/.youtube.key
+bowwowstream stream --test-pattern --duration 1m --key-file ~/.youtube.key rtmps://a.rtmps.youtube.com/live2
+
+# 動画ファイルを繰り返し流す
+bowwowstream stream --loop --key-file ~/.youtube.key video.mp4 rtmps://a.rtmps.youtube.com/live2
+
+# 静止画と音声(ラジオ風)
+bowwowstream stream --image cover.png --audio radio.mp3 --loop --key-file ~/.youtube.key rtmps://a.rtmps.youtube.com/live2
+
+# 自分の ffmpeg コマンドの出力をそのまま送る
+ffmpeg -re -i in.mp4 -c:v libx264 -preset veryfast -g 60 -c:a aac -f flv - | bowwowstream stream --flv - rtmp://live.twitch.tv/app/KEY
+```
+
+URL の最後の要素を配信キーとして扱います(`rtmp://host/app/KEY`)。`--key-file` か `BOWWOW_STREAM_KEY` を使うと、URL はキーなしで書けます。`--dry-run` で実行される ffmpeg のコマンドを確かめられます。
+
+## Muse で使う
+
+Muse にこのリポジトリの URL を渡し、「この動画を YouTube に配信して」のように頼みます。エージェントは SKILL.md に従ってインストールし、`doctor` で経路を確かめてから配信します。
+
+RTMP と RTMPS は Muse では「HTTP 以外の TCP 接続」なので、事前に次の設定が要ります。
+
+1. 設定 > アクセス許可 で「その他のTCP接続」(Other TCP connections)を **拒否** から **確認** にする。
+2. 配信を始めると、配信先の IP とポートの許可カードが出るので **常に許可** を選ぶ。「1回だけ許可」だと再接続のたびにカードが出ます。
+3. `doctor` が DNS で失敗する場合は「外部DNS検索」(External DNS lookups)も許可する。
+
+調べたことは [docs/muse.md](docs/muse.md) にまとめています。要点は次のとおりです。
+
+- CPU は1〜2個分、GPU はありません。既定の `medium`(720p30)か、重ければ `low`(480p30)を使います。
+- UDP は通らないので、SRT や WebRTC は使えません。
+- VM が入れ替わると残るのは `/home/hatch` だけで、配信も止まります。キーやログはそこに置きます。
+
+## コマンド
+
+| コマンド | 内容 |
+|---|---|
+| `bowwowstream stream [options] [入力] rtmp[s]://host/app[/KEY]` | ffmpeg でエンコードして配信する |
+| `bowwowstream doctor [rtmp[s]://host/app]` | マシン、ffmpeg、配信先までの経路を確かめる |
+| `bowwowstream presets` | プリセットの一覧 |
+| `bowwowstream update` | 最新のリリースに更新する |
+
+### stream の主なオプション
+
+| オプション | 内容 |
+|---|---|
+| `--test-pattern` | テスト映像と 440 Hz の音を流す |
+| `--image FILE` / `--audio FILE` | 静止画と、その下で流す音声 |
+| `--loop` | 入力の最後まで来たら最初から流す |
+| `--live-input` | 入力がすでにライブ(カメラや別の配信)のとき。`-re` を付けない |
+| `--text TEXT` | 映像の左下に文字を重ねる(ffmpeg の drawtext とフォントが要る) |
+| `--flv FILE\|-` | ffmpeg を使わず、H.264/AAC の FLV をそのまま送る |
+| `--preset low\|medium\|high\|copy` | 画質の目安。`copy` は再エンコードしない |
+| `--size WxH` `--fps N` `--video-bitrate K` `--audio-bitrate K` `--x264-preset P` `--threads N` | プリセットの値を上書きする |
+| `--key-file FILE` | 配信キーをファイルから読む(なければ `BOWWOW_STREAM_KEY`、それもなければ URL) |
+| `--transport auto\|direct\|proxy` | 直接つなぐか、HTTP プロキシの CONNECT を使うか |
+| `--proxy URL` | プロキシ(既定は `HTTPS_PROXY`。`NO_PROXY` も見る) |
+| `--ca-file FILE` | RTMPS で追加で信頼する CA 証明書(PEM) |
+| `--retries N` | 切れたあと続けてつなぎ直す回数。既定の -1 は無制限 |
+| `--duration 30m` | この時間で配信を終える |
+| `--stats 10s` | ビットレートと速度をログに出す間隔 |
+| `--dry-run` | ffmpeg のコマンドと配信先を表示して終わる |
+
+### プリセット
+
+| 名前 | 内容 |
+|---|---|
+| `low` | 854x480 30fps、映像 1.2 Mbps、x264 veryfast |
+| `medium` | 1280x720 30fps、映像 2.5 Mbps、x264 superfast(既定) |
+| `high` | 1920x1080 30fps、映像 4.5 Mbps、x264 ultrafast |
+| `copy` | 再エンコードしない。入力が H.264 と AAC のとき |
+
+どのプリセットもキーフレームを2秒ごとに入れ、音声は AAC 48 kHz ステレオです。入力に音声がなければ無音を足します。YouTube も Twitch も音声のない配信を嫌うためです。
+
+ログの `speed` が 1.0x を下回り続けるときは、エンコードが追いついていません。bowwowstream が警告を出すので、`--preset low` や `--fps 24` に下げてください。参考までに、Intel Xeon 2.1 GHz の1コアに限ったテスト映像では、`low` も `medium` も 1.00x を保ちました。実際の映像は動きが多いぶん重くなります。
+
+## 仕組み
+
+```
+入力 ──> ffmpeg ──(FLV, パイプ)──> bowwowstream ──(RTMP/RTMPS)──> 配信先
+         H.264/AAC                  ・直接 TCP または HTTP CONNECT
+                                    ・TLS(RTMPS)
+                                    ・切断時の再接続とキーフレーム待ち
+```
+
+RTMP の送信は外部ライブラリを使わずに実装しています(ハンドシェイク、チャンク、AMF0、connect・releaseStream・FCPublish・createStream・publish、Ping への応答、受信確認)。配信ソフトと同じ手順なので、YouTube、Twitch、Facebook、nginx-rtmp などの一般的な取り込みサーバーにつながる想定です。
+
+## 制限
+
+- 送信だけで、RTMP の受信(サーバー)はしません。
+- 映像は H.264(Enhanced RTMP の HEVC などは `copy` で通しますが、受け側次第です)、音声は AAC です。
+- 1つのプロセスで1つの配信先です。複数に送るときはプロセスを分けます。
+
+## 開発
+
+```sh
+go test ./...            # 単体テスト(テスト用の RTMP サーバーへの送信と再接続を含む)
+sh scripts/e2e.sh        # ffmpeg を RTMP サーバーにして、テスト映像を送って確かめる
+```
+
+`vX.Y.Z` のタグを push すると、CI が x64 と arm64 の tar.gz と `SHA256SUMS` をリリースに載せます。`install.sh` は最新のリリースを入れます。公開したタグは動かさないでください。

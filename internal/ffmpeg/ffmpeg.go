@@ -1,0 +1,297 @@
+// Package ffmpeg builds the ffmpeg command that encodes the input into FLV (H.264 and AAC) on stdout, for a CPU
+// that has little to spare.
+package ffmpeg
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+)
+
+// Preset is a resolution, frame rate and bitrates.
+type Preset struct {
+	Name        string
+	Width       int
+	Height      int
+	FPS         int
+	VideoKbps   int
+	AudioKbps   int
+	X264Preset  string
+	Copy        bool
+	Description string
+}
+
+// Presets are chosen for a VM with one or two CPUs' worth of time, such as Muse's.
+var Presets = []Preset{
+	{Name: "low", Width: 854, Height: 480, FPS: 30, VideoKbps: 1200, AudioKbps: 128, X264Preset: "veryfast",
+		Description: "480p30, 1.2 Mbps: fits about one CPU"},
+	{Name: "medium", Width: 1280, Height: 720, FPS: 30, VideoKbps: 2500, AudioKbps: 128, X264Preset: "superfast",
+		Description: "720p30, 2.5 Mbps: the default; about 1.5 CPUs"},
+	{Name: "high", Width: 1920, Height: 1080, FPS: 30, VideoKbps: 4500, AudioKbps: 160, X264Preset: "ultrafast",
+		Description: "1080p30, 4.5 Mbps: needs 2 CPUs or more"},
+	{Name: "copy", Copy: true,
+		Description: "no re-encoding: the input must already be H.264 (or HEVC) and AAC"},
+}
+
+// FindPreset returns the preset named name.
+func FindPreset(name string) (Preset, error) {
+	for _, p := range Presets {
+		if p.Name == name {
+			return p, nil
+		}
+	}
+	names := make([]string, len(Presets))
+	for i, p := range Presets {
+		names[i] = p.Name
+	}
+	return Preset{}, fmt.Errorf("there is no preset %q; the presets are %s", name, strings.Join(names, ", "))
+}
+
+// Input says what to encode.
+type Input struct {
+	// Path is a file or URL ffmpeg reads. Empty with TestPattern.
+	Path string
+	// TestPattern streams ffmpeg's test card and a tone instead of a file.
+	TestPattern bool
+	// Image is a still picture to show (with Audio, or silence).
+	Image string
+	// Audio is an audio file or URL to play under Image.
+	Audio string
+	// Loop plays a file again from the start when it ends.
+	Loop bool
+	// Realtime reads the input at its own speed (-re). Off for an input that is already live.
+	Realtime bool
+	// Text is drawn over the picture (needs ffmpeg built with drawtext).
+	Text string
+}
+
+// Settings override a preset.
+type Settings struct {
+	Preset     Preset
+	Width      int
+	Height     int
+	FPS        int
+	VideoKbps  int
+	AudioKbps  int
+	X264Preset string
+	Threads    int
+	// HasAudio is whether Path has an audio stream; when false, silence is added, which platforms expect.
+	HasAudio bool
+	// Extra are more arguments put before the output.
+	Extra []string
+}
+
+// Find returns the ffmpeg to run: explicit, $BOWWOW_FFMPEG, PATH, then ~/.local/bin.
+func Find(explicit string) (string, error) {
+	for _, c := range []string{explicit, os.Getenv("BOWWOW_FFMPEG")} {
+		if c != "" {
+			if _, err := os.Stat(c); err != nil {
+				return "", fmt.Errorf("ffmpeg %s: %w", c, err)
+			}
+			return c, nil
+		}
+	}
+	if p, err := exec.LookPath("ffmpeg"); err == nil {
+		return p, nil
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		p := filepath.Join(home, ".local", "bin", "ffmpeg")
+		if _, err := os.Stat(p); err == nil {
+			return p, nil
+		}
+	}
+	return "", errors.New("ffmpeg is not installed: give --ffmpeg PATH, or pipe FLV in with --flv - (see the README)")
+}
+
+// Version is ffmpeg's first line of -version.
+func Version(ctx context.Context, ffmpeg string) (string, error) {
+	out, err := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-version").Output()
+	if err != nil {
+		return "", err
+	}
+	line, _, _ := strings.Cut(string(out), "\n")
+	return strings.TrimSpace(line), nil
+}
+
+// HasEncoder reports whether ffmpeg lists the encoder.
+func HasEncoder(ctx context.Context, ffmpeg, name string) bool {
+	out, err := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-encoders").Output()
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 2 && f[1] == name {
+			return true
+		}
+	}
+	return false
+}
+
+// HasFilter reports whether ffmpeg lists the filter.
+func HasFilter(ctx context.Context, ffmpeg, name string) bool {
+	out, err := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-filters").Output()
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 2 && f[1] == name {
+			return true
+		}
+	}
+	return false
+}
+
+// ProbeAudio reports whether path has an audio stream, using ffprobe beside ffmpeg. ok is false when it could not tell.
+func ProbeAudio(ctx context.Context, ffmpeg, path string) (has, ok bool) {
+	probe := filepath.Join(filepath.Dir(ffmpeg), "ffprobe")
+	if _, err := os.Stat(probe); err != nil {
+		p, err := exec.LookPath("ffprobe")
+		if err != nil {
+			return false, false
+		}
+		probe = p
+	}
+	out, err := exec.CommandContext(ctx, probe, "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", path).Output()
+	if err != nil {
+		return false, false
+	}
+	var r struct {
+		Streams []struct {
+			CodecType string `json:"codec_type"`
+		} `json:"streams"`
+	}
+	if json.Unmarshal(out, &r) != nil {
+		return false, false
+	}
+	for _, s := range r.Streams {
+		if s.CodecType == "audio" {
+			return true, true
+		}
+	}
+	return false, true
+}
+
+// DefaultThreads is what x264 gets: the CPUs this process may use.
+func DefaultThreads() int {
+	n := runtime.NumCPU()
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
+
+// Args builds ffmpeg's arguments: the input, then H.264 and AAC in FLV on stdout.
+func Args(in Input, s Settings) ([]string, error) {
+	p := s.Preset
+	w, h, fps := pick(s.Width, p.Width), pick(s.Height, p.Height), pick(s.FPS, p.FPS)
+	vk, ak := pick(s.VideoKbps, p.VideoKbps), pick(s.AudioKbps, p.AudioKbps)
+	x264 := p.X264Preset
+	if s.X264Preset != "" {
+		x264 = s.X264Preset
+	}
+	args := []string{"-hide_banner", "-nostdin", "-loglevel", "warning", "-nostats"}
+
+	addSilence := false
+	switch {
+	case in.TestPattern:
+		if p.Copy {
+			return nil, errors.New("the copy preset needs an input file, not the test pattern")
+		}
+		args = append(args, "-re",
+			"-f", "lavfi", "-i", fmt.Sprintf("testsrc2=size=%dx%d:rate=%d", w, h, fps),
+			"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000")
+	case in.Image != "":
+		if p.Copy {
+			return nil, errors.New("the copy preset cannot stream a still image")
+		}
+		args = append(args, "-re", "-loop", "1", "-framerate", strconv.Itoa(fps), "-i", in.Image)
+		if in.Audio != "" {
+			if in.Loop {
+				args = append(args, "-stream_loop", "-1")
+			}
+			if in.Realtime {
+				args = append(args, "-re")
+			}
+			args = append(args, "-i", in.Audio)
+		} else {
+			addSilence = true
+		}
+	case in.Path != "":
+		if in.Loop {
+			args = append(args, "-stream_loop", "-1")
+		}
+		if in.Realtime {
+			args = append(args, "-re")
+		}
+		args = append(args, "-i", in.Path)
+		if !s.HasAudio {
+			addSilence = true
+		}
+	default:
+		return nil, errors.New("nothing to stream: give an input file or URL, --image, or --test-pattern")
+	}
+	audioFromFile := in.Path != "" && !addSilence
+	if addSilence {
+		args = append(args, "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000")
+	}
+	if audioFromFile {
+		args = append(args, "-map", "0:v:0", "-map", "0:a:0")
+	} else {
+		args = append(args, "-map", "0:v:0", "-map", "1:a:0")
+	}
+
+	if p.Copy {
+		args = append(args, "-c:v", "copy")
+		if audioFromFile {
+			args = append(args, "-c:a", "copy")
+		} else {
+			args = append(args, "-c:a", "aac", "-b:a", fmt.Sprintf("%dk", pick(s.AudioKbps, 128)))
+		}
+	} else {
+		vf := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,fps=%d,format=yuv420p",
+			w, h, w, h, fps)
+		if in.Text != "" {
+			vf += ",drawtext=text='" + escapeDrawtext(in.Text) + "':x=24:y=h-th-24:fontsize=h/18:fontcolor=white:box=1:boxcolor=black@0.5:boxborderw=8"
+		}
+		gop := fps * 2 // a keyframe every 2 seconds, as YouTube and Twitch ask
+		threads := s.Threads
+		if threads <= 0 {
+			threads = DefaultThreads()
+		}
+		args = append(args,
+			"-vf", vf,
+			"-c:v", "libx264", "-preset", x264, "-tune", "zerolatency", "-profile:v", "main",
+			"-b:v", fmt.Sprintf("%dk", vk), "-maxrate", fmt.Sprintf("%dk", vk), "-bufsize", fmt.Sprintf("%dk", vk*2),
+			"-g", strconv.Itoa(gop), "-keyint_min", strconv.Itoa(gop), "-sc_threshold", "0",
+			"-threads", strconv.Itoa(threads),
+			"-c:a", "aac", "-b:a", fmt.Sprintf("%dk", ak), "-ar", "48000", "-ac", "2")
+	}
+	// End with the file when silence or a looped still would otherwise go on for ever.
+	if (in.Path != "" && addSilence) || (in.Image != "" && in.Audio != "") {
+		args = append(args, "-shortest")
+	}
+	args = append(args, s.Extra...)
+	args = append(args, "-flvflags", "no_duration_filesize", "-f", "flv", "pipe:1")
+	return args, nil
+}
+
+func pick(v, def int) int {
+	if v > 0 {
+		return v
+	}
+	return def
+}
+
+func escapeDrawtext(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `'`, `'\''`, `:`, `\:`, `%`, `\%`)
+	return r.Replace(s)
+}
