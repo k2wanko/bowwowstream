@@ -37,9 +37,11 @@ sleep 6
 "$bin" avatar "$work/pack"
 "$bin" bgm "$work/bgm.wav" --volume 0.4
 sleep 2
+# Something is already playing, so the next two wait in the queue and the reply goes first.
+"$bin" say "$work/line.wav" --caption "opener"
 "$bin" say "$work/line.wav" --priority chat --caption "small talk"
 "$bin" say "$work/line.wav" --priority reply
-sleep 5
+sleep 7
 curl -fsS -H 'Content-Type: application/json' -d "{\"file\":\"$work/line.wav\",\"priority\":\"comment\"}" http://127.0.0.1:19352/say
 sleep 0.5
 curl -fsS -H 'Content-Type: audio/wav' --data-binary "@$work/line.wav" 'http://127.0.0.1:19352/say?interrupt=1&name=urgent.wav'
