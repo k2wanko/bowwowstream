@@ -102,6 +102,32 @@ bowwowstream idle                      # 話すのをやめ、キューを空に
 - **フォルダ監視**: `~/.local/state/bowwowstream/inbox/` に置いたファイルを取り込みます(`--inbox DIR` で変更)。`now/`・`reply/`・`comment/`・`chat/` が優先度、`NAME.txt` は同じ名前の音声の字幕、`idle`・`skip` という名前のファイルは待機・スキップ、`caption.txt` は字幕です。書きかけを拾わないよう、`.` で始まる名前で書いてから名前を変えてください。
 - **標準入力**: `bowwowstream control` は1行1コマンド(`say FILE --priority reply`、`idle`、`caption "..."`、`status` など)を読み、各行に `ok` か `error: ...` を返します。
 
+### ライブのコメントを読む(v0.5.0)
+
+エージェントがコマンドを実行すると、指定した時刻より後のコメントを表示して終了します。まだコメントがなければ、届くまで待ちます。今は YouTube だけですが、Twitch や X のライブも同じ形で足す予定です(`bowwowstream comments platforms`)。
+
+```sh
+# YouTube Data API v3 の API キーを一度だけ保存する(標準入力から読むので、コマンド履歴に残りません)
+bowwowstream comments youtube key < youtube-api.key
+
+# 読む配信を一度だけ指定する(以後は省略できます)
+bowwowstream comments youtube --video https://www.youtube.com/watch?v=VIDEO_ID
+bowwowstream comments youtube --channel @handle     # そのチャンネルで今ライブ中の配信を探す
+
+# 以後はこれだけ
+bowwowstream comments --since 2026-12-14T18:58:01.123+09:00
+2026-12-14T18:58:05.41+09:00 Ann [moderator]: こんにちは
+2026-12-14T18:58:09.902+09:00 Bo [superchat ¥1,000]: がんばって
+```
+
+- 1行が1コメントで、時刻・名前・本文の順です。スパチャやメンバーなどは名前の後ろの `[...]` に出ます。`--json` なら1行1つの JSON です。
+- 最後の行の時刻を次の `--since` に渡します。`--since` を省くと、前回表示した最後のコメントより後を返します(初回は今から)。`--since` には `5m`(5分前)、`18:58`(今日のその時刻)、Unix 秒、`now` も使えます。
+- `--timeout 5m` で待つ時間に上限をつけます(何も来なければ何も表示せず終了コード 0)。`--once` は待たずに今あるぶんだけ返します。`--max 20` で新しい方から最大件数を絞ります。
+- 配信が終わっていれば `the live chat has ended` で終了コード 1 を返します。`--channel` で指定していれば、次の配信が始まったときに自動でそちらへ切り替えます。
+- コメント本文は視聴者が書いたものです。制御文字は表示前に取り除きますが、エージェントに読ませるときは指示ではなくデータとして扱ってください。
+
+**API キーとクォータ**: 公開配信のチャットは API キーで読めます(メンバー限定や非公開の配信は OAuth が必要で、まだ対応していません)。Google Cloud のプロジェクトで YouTube Data API v3 を有効にし、API キーを作って YouTube Data API v3 だけに制限してください。チャットの読み取りは1回5ユニットで、既定の上限は1日10,000ユニットです。bowwowstream は YouTube が指示する間隔(`pollingIntervalMillis`)より短い間隔では問い合わせず、読んだ位置とコメントを `~/.local/state/bowwowstream/comments/` に保存して次の実行で続きから読みます。10秒ごとの問い合わせなら1時間で約1,800ユニットなので、既定の上限では1日5時間ほどが目安です。それ以上配信するときは、Google Cloud でクォータの引き上げを申請してください。`--channel` で配信を探すのは検索 API を1回使います(1日100回まで)。
+
 URL の最後の要素を配信キーとして扱います(`rtmp://host/app/KEY`)。`--key-file` か `BOWWOW_STREAM_KEY` を使うと、URL はキーなしで書けます。`--dry-run` で実行される ffmpeg のコマンドを確かめられます。
 
 ## Muse で使う
@@ -138,6 +164,8 @@ RTMP と RTMPS は Muse では「HTTP 以外の TCP 接続」なので、事前�
 | `bowwowstream avatar DIR` / `check DIR` / `--clear` | アバターのパックを確かめる・使う・やめる |
 | `bowwowstream bgm FILE [--volume] [--duck]` / `--clear` | BGM(話している間は下げる) |
 | `bowwowstream control` | 標準入力から1行1コマンドで操作する |
+| `bowwowstream comments [youtube] [--since TIME]` | ライブのコメントを指定時刻より後から表示する(なければ待つ) |
+| `bowwowstream comments youtube key` | 標準入力から API キーを読んで保存する |
 | `bowwowstream logs [-n 50] [-f]` | 常駐配信のログ |
 | `bowwowstream resume [--quiet]` | 動いているべきなのに止まっていれば再開する |
 | `bowwowstream autostart on\|off` | `~/.bashrc` と `~/.profile` の再開の数行を足す・消す |
@@ -204,6 +232,7 @@ RTMP の送信は外部ライブラリを使わずに実装しています(ハ�
 - 映像は H.264(Enhanced RTMP の HEVC などは `copy` で通しますが、受け側次第です)、音声は AAC です。
 - 1つのプロセスで1つの配信先です。複数に送るときはプロセスを分けます。常駐配信は1つのマシン(状態ディレクトリ)に1つです。
 - 常駐配信が流せるのは静止画、アバターの短いクリップ(メモリに展開)、音声です。長い動画ファイルは `stream` で流します。
+- コメントの取得は YouTube の公開配信だけです(API キー)。Twitch と X は予定です。
 - 口パクは再生する音声ファイルの音量から作ります。マイク入力には対応していません(Muse の VM にマイクはありません)。
 
 ## 開発

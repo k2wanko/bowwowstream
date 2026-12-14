@@ -73,6 +73,19 @@ and exits 1. It also exits 1 when ffmpeg cannot open the input, with ffmpeg's la
 `bowwowstream stream -h` lists every option; `bowwowstream presets` the presets (low 480p30, medium 720p30, high
 1080p30, copy).
 
+### Live comments
+
+```sh
+bowwowstream comments youtube key < youtube-api.key            # once: a YouTube Data API v3 key, read from stdin
+bowwowstream comments youtube --video https://youtu.be/VIDEO_ID  # once: which stream (or --channel @handle)
+bowwowstream comments --since 2026-12-14T18:58:01.123+09:00     # comments after that time; waits while there are none
+```
+
+One line per comment: time, name, `[tags]`, text (or `--json`). Pass the last line's time as the next `--since`, or
+leave it out to read on after what was printed last. `--timeout 5m` caps the wait, `--once` does not wait. Reading the
+chat costs 5 quota units a poll (10,000 a day by default); bowwowstream never polls faster than YouTube asks and keeps
+its place between runs. Twitch and X live are planned under the same command.
+
 ## On Muse
 
 RTMP and RTMPS are non-HTTP TCP on Muse. In Settings > Permissions, set **Other TCP connections** from Deny to Ask,

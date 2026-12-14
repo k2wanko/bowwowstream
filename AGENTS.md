@@ -12,6 +12,10 @@ To stream for a user, follow skills/bowwowstream/SKILL.md. The notes below are f
 - `cmd_live.go`: the background stream's commands (`start`, `stop`, `status`, `image`, `play`, `queue`, `skip`,
   `caption`, `logs`, `resume`, `autostart`, and the hidden `daemon`) and the autostart lines.
 - `cmd_talk.go`: `play`/`say` with priorities, `idle`, `avatar`, `bgm`, and `control` (commands on standard input).
+- `cmd_comments.go`: `comments`: the platform, the kept stream and API key, and printing comments for agents.
+- `internal/chat`: live chat comments: `Source` (one per platform), `Fetch` (the store on disk with the cursor and
+  seen comments, polls no faster than the platform asks, waits while nothing is new), `ParseSince`, and `youtube.go`
+  (YouTube Data API v3 with an API key in a header).
 - `cmd_hook.go`: `muse-hook`, the Muse runtime hook that runs `resume` every 5 seconds and survives restarts.
 - `internal/live`: the state directory (config, status, picture, caption, queue, lock, log) and the daemon: one ffmpeg
   that reads raw frames on fd 3 and PCM on fd 4, fed in real time, so swaps never reconnect.

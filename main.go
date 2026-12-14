@@ -34,6 +34,7 @@ usage:
   bowwowstream stream [options] rtmps://host/app/KEY     encode with ffmpeg and stream
   bowwowstream doctor [rtmps://host/app]                 check ffmpeg and the way to the server
   bowwowstream presets                                   list the encoding presets
+  bowwowstream comments [youtube] [--since TIME]         print the live chat's comments after a time, waiting for one
   bowwowstream update                                    install the latest release
   bowwowstream --version
 
@@ -86,6 +87,8 @@ func main() {
 		err = runBGM(os.Args[2:])
 	case "control":
 		err = runControl(os.Args[2:])
+	case "comments":
+		err = runComments(ctx, os.Args[2:])
 	case "queue":
 		err = runQueue(os.Args[2:])
 	case "skip":
