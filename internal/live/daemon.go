@@ -74,7 +74,11 @@ func Daemon(ctx context.Context, d Dir, logf func(string, ...any), prepare Prepa
 				return nil
 			}
 			var se *rtmp.StatusError
-			if errors.As(err, &se) {
+			if errors.As(err, &se) && d.KeyWorked(plan.Publish.Endpoint.Stream) {
+				// The same key streamed before, so this is the service or the network having a bad moment (a
+				// stream that ended on the service's side, a proxy that hangs up): keep trying.
+				logf("the server refused the stream, but it took this key before, so trying again: %v", se)
+			} else if errors.As(err, &se) {
 				// The server refused the key: trying again would only be refused again, here and after every
 				// "resume", so the stream is switched off until "bowwowstream start" is run again.
 				msg := fmt.Sprintf("%v", err)
@@ -193,7 +197,18 @@ func run(ctx context.Context, d Dir, plan Plan, st *keeper, logf func(string, ..
 
 	pcfg := plan.Publish
 	pcfg.Logf = logf
-	pcfg.Event = st.event
+	key := pcfg.Endpoint.Stream
+	keyMarked := false
+	pcfg.Event = func(e publish.Event) {
+		// Statistics come only from a connection that has stayed up a while, which shows that the key works.
+		if e.Kind == "stats" && !keyMarked {
+			keyMarked = true
+			if err := d.SetKeyWorked(key); err != nil {
+				logf("noting that the key works: %v", err)
+			}
+		}
+		st.event(e)
+	}
 	perr := publish.Run(rctx, stdout, pcfg)
 	cancel()
 	go io.Copy(io.Discard, stdout)

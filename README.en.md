@@ -10,7 +10,9 @@ target is the VM of [Muse](https://muse.ai/).
   has ffmpeg.
 - **Gets through restricted networks:** a direct TCP connection or an HTTP CONNECT tunnel (`HTTPS_PROXY`,
   `NO_PROXY`, `--proxy`), with TLS for RTMPS.
-- **Reconnects:** after a break it sends the metadata and decoder configuration again and resumes at a keyframe.
+- **Reconnects:** after a break, or when a proxy silently stops passing data for 15 seconds, it sends the metadata
+  and decoder configuration again and resumes at a keyframe. The background stream also opens a new connection every
+  110 minutes without ending the stream, because Muse's network drops connections after about two hours.
 - **Keeps the key out of sight:** `--key-file` or `BOWWOW_STREAM_KEY`; logs mask it.
 - **Runs in the background and comes back:** `start` keeps one encoder streaming while you swap the picture, the
   caption and queued sounds (WAV, MP3...) from the command line, without reconnecting. Its state lives in the home
@@ -62,5 +64,5 @@ and exits 1. It also exits 1 when ffmpeg cannot open the input, with ffmpeg's la
 RTMP and RTMPS are non-HTTP TCP on Muse. In Settings > Permissions, set **Other TCP connections** from Deny to Ask,
 then approve the ingest's card with **Always allow**. UDP does not leave the VM, so SRT and WebRTC are out. Only
 `/home/hatch` survives a replaced VM; the background stream keeps its state in `~/.local/state/bowwowstream/`.
-Muse has no systemd, so `resume` runs when a shell reads `~/.bashrc` or `~/.profile`, and the skill has the agent
-run it at the start of each session. Muse's default font has no Japanese; pass `--font` for Japanese captions. See [docs/muse.md](docs/muse.md) (in Japanese) for the research and sources.
+Muse has no systemd; `bowwowstream muse-hook` writes a Muse hook script (polled every 5 seconds by the runtime,
+without the model, and kept across restarts) that runs `resume`, so the stream is back within seconds of a restart. Muse's default font has no Japanese; pass `--font` for Japanese captions. See [docs/muse.md](docs/muse.md) (in Japanese) for the research and sources.

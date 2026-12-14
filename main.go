@@ -86,6 +86,8 @@ func main() {
 		err = runLogs(os.Args[2:])
 	case "autostart":
 		err = runAutostart(os.Args[2:])
+	case "muse-hook":
+		err = runMuseHook(os.Args[2:])
 	case "daemon":
 		stop() // the daemon handles its own signals
 		err = runDaemon(os.Args[2:])
@@ -204,6 +206,7 @@ func runStream(ctx context.Context, args []string) error {
 		ffmpegPath  = fs.String("ffmpeg", "", "ffmpeg to use (default: $BOWWOW_FFMPEG, then PATH)")
 		keyFile     = fs.String("key-file", "", "read the stream key from this file (default: $BOWWOW_STREAM_KEY, then the URL)")
 		retries     = fs.Int("retries", -1, "how many times to reconnect in a row after the connection breaks; -1 without end")
+		reconnect   = fs.Duration("reconnect-every", 0, "open a new connection after this long, before the network drops it, such as 110m on Muse (0: only when it breaks)")
 		duration    = fs.Duration("duration", 0, "stop after this long (such as 30m); 0 for no limit")
 		stats       = fs.Duration("stats", 10*time.Second, "how often to log the bitrate and speed; 0 for never")
 		dryRun      = fs.Bool("dry-run", false, "print the ffmpeg command and the server, then stop")
@@ -255,6 +258,7 @@ func runStream(ctx context.Context, args []string) error {
 		Retries:      *retries,
 		FirstRetries: 2,
 		StatsEvery:   *stats,
+		Rotate:       *reconnect,
 		Logf:         logf,
 	}
 

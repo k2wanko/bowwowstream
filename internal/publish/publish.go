@@ -28,6 +28,12 @@ type Config struct {
 	Logf func(format string, args ...any)
 	// Event, when set, is told what happens to the connection, for a status display.
 	Event func(Event)
+	// Rotate, when positive, opens a new connection at the first keyframe after a connection has been up this long,
+	// before a proxy or NAT that drops long connections (Muse's after two hours) does it less tidily.
+	Rotate time.Duration
+	// WriteTimeout is how long a write may wait for the server before the connection counts as dropped; zero for
+	// rtmp.DefaultWriteTimeout.
+	WriteTimeout time.Duration
 }
 
 // Event is a change in the connection, or a line of statistics.
@@ -99,6 +105,8 @@ func Run(ctx context.Context, src io.Reader, cfg Config) error {
 
 var errSourceEnded = errors.New("the input ended")
 
+var errRotate = errors.New("time for a new connection")
+
 // ErrNothing is returned when the input ended before it gave anything to send, as when ffmpeg cannot open it.
 var ErrNothing = errors.New("the input ended before anything was encoded")
 
@@ -163,6 +171,14 @@ func (p *publisher) run(ctx context.Context) error {
 		}
 		p.streamed = true
 		err = p.session(ctx, conn)
+		if errors.Is(err, errRotate) {
+			// Leave without ending the stream, so the server takes the new connection as the same stream.
+			conn.Drop()
+			p.cfg.Logf("opening a new connection after %s, before the network drops this one", p.cfg.Rotate)
+			p.event(Event{Kind: "broken", Err: err})
+			failures = 0
+			continue
+		}
 		conn.Close()
 		if err == nil || errors.Is(err, errSourceEnded) || ctx.Err() != nil {
 			if ctx.Err() != nil {
@@ -246,6 +262,9 @@ func (p *publisher) open(ctx context.Context) (*rtmp.Conn, error) {
 		conn.Close()
 		return nil, err
 	}
+	if p.cfg.WriteTimeout > 0 {
+		conn.WriteTimeout = p.cfg.WriteTimeout
+	}
 	p.cfg.Logf("publishing to %s %s", e.Redacted(), route)
 	p.event(Event{Kind: "publishing", Route: route.String()})
 	return conn, nil
@@ -277,6 +296,7 @@ func (p *publisher) session(ctx context.Context, conn *rtmp.Conn) error {
 		ticker = tk.C
 	}
 	startBytes := conn.Written()
+	started := time.Now()
 	p.lastBytes, p.lastAt, p.statMedia = 0, time.Now(), 0
 	for {
 		t := p.pending
@@ -313,6 +333,9 @@ func (p *publisher) session(ctx context.Context, conn *rtmp.Conn) error {
 				continue
 			}
 			waitKey = false
+		} else if p.cfg.Rotate > 0 && t.IsKeyframe() && time.Since(started) >= p.cfg.Rotate {
+			p.pending = t // the next connection starts with this keyframe
+			return errRotate
 		}
 		if base < 0 {
 			base = int64(t.Timestamp)

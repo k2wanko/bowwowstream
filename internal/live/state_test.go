@@ -3,7 +3,9 @@ package live
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestQueueKeepsOrderAndNames(t *testing.T) {
@@ -96,5 +98,38 @@ func TestRunningFollowsTheLock(t *testing.T) {
 	f.Close()
 	if _, ok := d.Running(); ok {
 		t.Fatal("still running after the lock was let go")
+	}
+}
+
+func TestKeyWorked(t *testing.T) {
+	d := Dir(t.TempDir())
+	if err := d.Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	if d.KeyWorked("abcd-1234") {
+		t.Fatal("a key worked before it was ever used")
+	}
+	if err := d.SetKeyWorked("abcd-1234"); err != nil {
+		t.Fatal(err)
+	}
+	if !d.KeyWorked("abcd-1234") || d.KeyWorked("other-key") {
+		t.Fatal("KeyWorked does not follow the key")
+	}
+	b, _ := os.ReadFile(d.KeyOKFile())
+	if strings.Contains(string(b), "abcd") {
+		t.Fatal("the key itself was written down")
+	}
+}
+
+func TestReconnectEvery(t *testing.T) {
+	for in, want := range map[string]time.Duration{"": DefaultReconnect, "0": 0, "90m": 90 * time.Minute} {
+		if got, err := (Config{Reconnect: in}).ReconnectEvery(); err != nil || got != want {
+			t.Errorf("%q: %v %v", in, got, err)
+		}
+	}
+	for _, bad := range []string{"10s", "-5m", "soon"} {
+		if _, err := (Config{Reconnect: bad}).ReconnectEvery(); err == nil {
+			t.Errorf("%q was taken", bad)
+		}
 	}
 }

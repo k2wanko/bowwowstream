@@ -39,6 +39,7 @@ const liveUsage = `background stream:
   bowwowstream logs [-n 50] [-f]                      the daemon's log
   bowwowstream resume [--quiet]                       start the daemon again if it should be running
   bowwowstream autostart on|off                       resume from ~/.bashrc and ~/.profile (on after "start")
+  bowwowstream muse-hook                              write a Muse hook that resumes it within seconds of a reboot
 `
 
 func liveDir() (live.Dir, error) {
@@ -90,6 +91,10 @@ func prepare(cfg live.Config) (live.Plan, error) {
 	if transport == "" {
 		transport = "auto"
 	}
+	rotate, err := cfg.ReconnectEvery()
+	if err != nil {
+		return plan, err
+	}
 	return live.Plan{
 		FFmpeg:   bin,
 		Settings: set,
@@ -101,6 +106,7 @@ func prepare(cfg live.Config) (live.Plan, error) {
 			Retries:      -1,
 			FirstRetries: -1,
 			StatsEvery:   10 * time.Second,
+			Rotate:       rotate,
 		},
 	}, nil
 }
@@ -152,6 +158,7 @@ func runStart(args []string) error {
 		image      = fs.String("image", "", "picture to show from the start")
 		caption    = fs.String("caption", "", "caption to draw from the start")
 		noAuto     = fs.Bool("no-autostart", false, "do not add the resume line to ~/.bashrc and ~/.profile")
+		reconnect  = fs.String("reconnect-every", "", "open a new connection after this long, before the network drops it (default 110m, a little under Muse's two hours; 0 for never)")
 	)
 	fs.Usage = func() {
 		fmt.Fprint(fs.Output(), "usage: bowwowstream start [options] [rtmp[s]://host[:port]/app]\n\n"+
@@ -242,6 +249,7 @@ func runStart(args []string) error {
 	num("threads", &cfg.Threads, *threads)
 	str("ffmpeg", &cfg.FFmpeg, *ffmpegPath)
 	str("font", &cfg.Font, *font)
+	str("reconnect-every", &cfg.Reconnect, *reconnect)
 	str("transport", &cfg.Transport, dial.transport)
 	str("proxy", &cfg.Proxy, dial.proxy)
 	str("ca-file", &cfg.CAFile, dial.caFile)
@@ -383,8 +391,15 @@ func runStop(args []string) error {
 func runResume(args []string) error {
 	fs := flag.NewFlagSet("resume", flag.ContinueOnError)
 	quiet := fs.Bool("quiet", false, "print nothing, and do not wait")
+	noWait := fs.Bool("no-wait", false, "print one line and do not wait for the stream to connect")
+	dryRun := fs.Bool("dry-run", false, "say what would be done, and do nothing")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	say := func(format string, a ...any) {
+		if !*quiet {
+			fmt.Printf(format+"\n", a...)
+		}
 	}
 	d, err := live.DefaultDir()
 	if err != nil {
@@ -392,28 +407,40 @@ func runResume(args []string) error {
 	}
 	cfg, err := d.ReadConfig()
 	if err != nil || !cfg.Enabled {
-		if !*quiet {
-			fmt.Println("nothing to resume: the stream is not switched on (bowwowstream start)")
+		if cfg.Disabled != "" {
+			say("nothing to resume: the stream switched itself off: %s", firstLine(cfg.Disabled))
+		} else {
+			say("nothing to resume: the stream is not switched on (bowwowstream start)")
 		}
 		return nil
 	}
 	if pid, ok := d.Running(); ok {
-		if !*quiet {
-			fmt.Printf("already running (pid %d)\n", pid)
-		}
+		say("already running (pid %d)", pid)
+		return nil
+	}
+	if *dryRun {
+		say("would start the stream again")
 		return nil
 	}
 	if err := d.Ensure(); err != nil {
 		return err
 	}
-	if _, err := spawn(d); err != nil {
+	pid, err := spawn(d)
+	if err != nil {
 		return err
 	}
-	if *quiet {
+	say("started the stream again (pid %d)", pid)
+	if *quiet || *noWait {
 		return nil
 	}
-	fmt.Println("resumed")
 	return waitStarted(d)
+}
+
+func firstLine(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
 }
 
 var errNotRunning = errors.New("not running")

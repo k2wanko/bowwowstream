@@ -11,6 +11,7 @@ To stream for a user, follow skills/bowwowstream/SKILL.md. The notes below are f
 - `main.go`: the commands (`stream`, `doctor`, `presets`, `update`) and running ffmpeg.
 - `cmd_live.go`: the background stream's commands (`start`, `stop`, `status`, `image`, `play`, `queue`, `skip`,
   `caption`, `logs`, `resume`, `autostart`, and the hidden `daemon`) and the autostart lines.
+- `cmd_hook.go`: `muse-hook`, the Muse runtime hook that runs `resume` every 5 seconds and survives restarts.
 - `internal/live`: the state directory (config, status, picture, caption, queue, lock, log) and the daemon: one ffmpeg
   that reads raw frames on fd 3 and PCM on fd 4, fed in real time, so swaps never reconnect.
 - `internal/ffmpeg`: the presets and the ffmpeg arguments: H.264 (x264, a keyframe every 2 s) and AAC in FLV on stdout.

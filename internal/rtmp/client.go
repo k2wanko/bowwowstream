@@ -76,7 +76,18 @@ type Conn struct {
 	err     error
 
 	written uint64
+
+	// WriteTimeout bounds each message written while publishing. A connection that a proxy or NAT dropped without
+	// telling either end takes writes until the socket buffer is full and then blocks for many minutes; past this
+	// the connection counts as broken.
+	WriteTimeout time.Duration
 }
+
+// DefaultWriteTimeout is the WriteTimeout of a new Conn.
+const DefaultWriteTimeout = 15 * time.Second
+
+// ErrStalled is returned when the server stopped taking data.
+var ErrStalled = errors.New("the server stopped taking data (the connection was probably dropped on the way)")
 
 // Handshake runs the plain RTMP handshake (C0 C1 C2) on nc.
 func Handshake(nc net.Conn, br *bufio.Reader) error {
@@ -123,6 +134,8 @@ func Connect(ctx context.Context, nc net.Conn, t Target) (*Conn, error) {
 		cr:   newChunkReader(br),
 		cw:   &chunkWriter{w: nc, size: 128},
 		done: make(chan struct{}),
+
+		WriteTimeout: DefaultWriteTimeout,
 	}
 	if err := c.writeMessage(&Message{CSID: csidControl, Type: TypeSetChunkSize, Payload: be32(outChunkSize)}); err != nil {
 		return nil, err
@@ -328,6 +341,8 @@ func (c *Conn) readLoop() {
 		m, err := c.readControl()
 		if err != nil {
 			c.fail(err)
+			// A writer may be blocked on a connection the server already left; closing it lets the writer return.
+			c.nc.Close()
 			return
 		}
 		if m == nil {
@@ -341,6 +356,7 @@ func (c *Conn) readLoop() {
 			info := statusInfo(vals)
 			if amf.String(info["level"]) == "error" {
 				c.fail(&StatusError{Command: "publish", Code: amf.String(info["code"]), Description: amf.String(info["description"])})
+				c.nc.Close()
 				return
 			}
 		}
@@ -370,7 +386,15 @@ func (c *Conn) Err() error {
 func (c *Conn) writeMessage(m *Message) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
+	if c.WriteTimeout > 0 {
+		_ = c.nc.SetWriteDeadline(time.Now().Add(c.WriteTimeout))
+	}
 	if err := c.cw.write(m); err != nil {
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			err = ErrStalled
+		}
+		c.fail(err)
 		return err
 	}
 	c.written += uint64(len(m.Payload))
@@ -410,10 +434,17 @@ func (c *Conn) WriteVideo(data []byte, ts uint32) error {
 // Close ends the stream politely (FCUnpublish, deleteStream) and closes the connection.
 func (c *Conn) Close() error {
 	_ = c.nc.SetWriteDeadline(time.Now().Add(2 * time.Second))
-	if c.streamID != 0 {
+	if c.streamID != 0 && c.Err() == nil {
 		_ = c.send("FCUnpublish", amf.Null{}, c.name)
 		_ = c.send("deleteStream", amf.Null{}, float64(c.streamID))
 	}
+	c.fail(net.ErrClosed)
+	return c.nc.Close()
+}
+
+// Drop closes the connection without ending the stream, as a network failure would, so that a new connection can
+// carry on with the same stream.
+func (c *Conn) Drop() error {
 	c.fail(net.ErrClosed)
 	return c.nc.Close()
 }

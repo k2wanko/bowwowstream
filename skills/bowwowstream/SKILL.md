@@ -28,9 +28,27 @@ else git clone -q --depth 1 https://github.com/k2wanko/bowwowstream /home/hatch/
 ```
 
 Call it as `~/.local/bin/bowwowstream`, which is often not on an agent's PATH. `resume` starts the background stream
-again if it was on and is not running, for example after Muse replaced the VM; it does nothing otherwise. Run it at
-the start of every session, because Muse has no service manager: the lines that `start` adds to `~/.bashrc` and
-`~/.profile` bring it back only when a shell reads them.
+again if it was on and is not running, for example after Muse restarted or replaced the VM; it does nothing otherwise.
+
+### The restart hook, once
+
+Muse has no systemd, and only the home directory survives a restart. What Muse does keep across restarts is the
+runtime's saved hooks: shell scripts it polls every few seconds without the model. Before the first background stream,
+check whether a hook with the id `bowwowstream-resume` is registered (Muse keeps hook definitions
+in `/home/hatch/hooks/definitions/`). If it is not:
+
+1. Run `~/.local/bin/bowwowstream muse-hook`. It writes `/home/hatch/hooks/scripts/bowwowstream-resume.sh` and
+   prints the hook's definition: id `bowwowstream-resume`, that script, prompt `None.`, poll every 5 seconds,
+   timeout 30 seconds, delivery to the main chat.
+2. Register the hook with those values using your hook tool. It may start disabled.
+3. Dry-run it. It must answer `silent`, with a message such as `dry-run: would start the stream again` or
+   `dry-run: nothing to resume`.
+4. Enable it.
+
+From then on, within about 5 seconds of a restart, or of the stream's process dying, the hook runs `resume` and the
+stream is back with the same picture, caption and queue. It never wakes you and costs no model tokens. `stop` switches
+the stream off, and the hook then does nothing; no need to disable it. If the hook cannot be registered, run `resume`
+at the start of every session instead.
 
 ## 2. What the user gives
 
@@ -96,8 +114,13 @@ $bws status                                  # what it shows and plays, speed, a
 - Captions need a font with the user's characters. Muse's ffmpeg falls back to a font without Japanese glyphs, so for
   Japanese give `--font` a CJK font file the user has (for example a Noto Sans CJK `.otf` in `/home/hatch/fonts/`).
   If drawing the caption fails, the stream goes on without it and the log says why.
-- It keeps reconnecting while it is on. A refused or wrong key is the exception: it switches itself off, `status`
-  shows the reason, and trying again will not help until the key is fixed.
+- It keeps reconnecting while it is on: when the connection breaks, and when it goes silent (no data taken for 15
+  seconds, as when a proxy drops it without closing it).
+- Muse's network drops a connection after about two hours. So the background stream opens a new connection every
+  110 minutes, at a keyframe and without ending the stream, so the service carries on with the same broadcast.
+  `--reconnect-every 90m` changes that, `0` turns it off.
+- A wrong key is refused the first time: it switches itself off, `status` shows the reason, and trying again will not
+  help until the key is fixed. Once a key has streamed, a refusal later (a hiccup on the service's side) is retried.
 - `stop` ends it and keeps it off, also across VMs. `autostart off` removes the lines from `~/.bashrc` and `~/.profile`.
 
 ### A one-off stream
@@ -121,8 +144,10 @@ echo $! > "$run.pid"
 | an H.264/AAC file as it is | `--preset copy FILE` (least CPU) |
 | video from another program's output | `-` as the input reads anything ffmpeg can from stdin; `--flv -` sends FLV already encoded |
 
-Give `--duration` unless the user asked for no end. Stop it with `kill -INT "$(cat "$run.pid")"`. Only one stream
-can use a stream key at a time, so do not run `stream` while the background stream is on.
+Give `--duration` unless the user asked for no end. On Muse, add `--reconnect-every 110m` to a stream longer than two
+hours. A one-off stream does not come back after a restart; use the background stream for that. Stop it with
+`kill -INT "$(cat "$run.pid")"`. Only one stream can use a stream key at a time, so do not run `stream` while the
+background stream is on.
 
 ## 5. Watch and stop
 

@@ -230,7 +230,7 @@ func Dial(ctx context.Context, e *Endpoint, o Options) (net.Conn, Route, error) 
 
 // DialTCP connects straight to addr.
 func DialTCP(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
-	d := net.Dialer{Timeout: timeout, KeepAlive: 15 * time.Second}
+	d := net.Dialer{Timeout: timeout, KeepAlive: 15 * time.Second, Control: tcpUserTimeout}
 	nc, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
@@ -257,7 +257,7 @@ func DialProxy(ctx context.Context, proxy *url.URL, addr string, timeout time.Du
 	case "http", "":
 		nc, err = DialTCP(ctx, net.JoinHostPort(proxy.Hostname(), port), timeout)
 	case "https":
-		d := tls.Dialer{NetDialer: &net.Dialer{Timeout: timeout}, Config: &tls.Config{ServerName: proxy.Hostname()}}
+		d := tls.Dialer{NetDialer: &net.Dialer{Timeout: timeout, KeepAlive: 15 * time.Second, Control: tcpUserTimeout}, Config: &tls.Config{ServerName: proxy.Hostname()}}
 		nc, err = d.DialContext(ctx, "tcp", net.JoinHostPort(proxy.Hostname(), port))
 	default:
 		return nil, fmt.Errorf("proxy scheme %q is not supported; use an http:// proxy", proxy.Scheme)

@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -218,5 +220,131 @@ func waitFor(t *testing.T, srv *rtmptest.Server, ok func([]rtmptest.Session) boo
 			}
 			t.Fatalf("timed out: %d sessions, %d messages in the first", len(s), n)
 		}
+	}
+}
+
+func TestRotateOpensANewConnectionAtAKeyframe(t *testing.T) {
+	srv, err := rtmptest.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	pr, pw := io.Pipe()
+	go func() { pw.CloseWithError(stream(pw, 150, 10*time.Millisecond)) }()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var lines []string
+	cfg := Config{Endpoint: endpoint(t, srv.Addr(), "k"), Dial: netx.Options{Transport: "direct"}, Retries: -1,
+		Rotate: 400 * time.Millisecond, Logf: func(f string, a ...any) { lines = append(lines, fmt.Sprintf(f, a...)) }}
+	if err := Run(ctx, pr, cfg); err != nil {
+		t.Fatal(err)
+	}
+	ss := srv.Snapshot()
+	if len(ss) < 2 {
+		t.Fatalf("%d sessions in 1.5 s with a new connection every 400 ms", len(ss))
+	}
+	for i, s := range ss[:len(ss)-1] {
+		for _, c := range s.Commands {
+			if c == "FCUnpublish" || c == "deleteStream" {
+				t.Errorf("session %d ended the stream (%s) when it only had to change connections", i, c)
+			}
+		}
+	}
+	// Each new connection starts with the headers and then, right away, a keyframe: nothing is skipped.
+	second := ss[1].Messages
+	if len(second) < 4 || second[3].Type != rtmp.TypeVideo || second[3].Payload[0]>>4 != 1 {
+		t.Fatalf("the second connection does not start with headers and a keyframe: %d messages", len(second))
+	}
+	if !strings.Contains(strings.Join(lines, "\n"), "opening a new connection") {
+		t.Errorf("no log line for the new connection:\n%s", strings.Join(lines, "\n"))
+	}
+	// Every frame reached the server exactly once across the connections.
+	video := 0
+	for _, s := range ss {
+		for _, m := range s.Messages {
+			if m.Type == rtmp.TypeVideo && m.Payload[1] == 1 {
+				video++
+			}
+		}
+	}
+	if video != 150 {
+		t.Errorf("%d video frames arrived, want 150", video)
+	}
+}
+
+// A proxy that stops passing data on without closing anything (as a dropped NAT or proxy entry looks) must not
+// stall the stream: the sender notices and connects again.
+func TestReconnectAfterTheConnectionGoesSilent(t *testing.T) {
+	srv, err := rtmptest.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for n := 0; ; n++ {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			up, err := net.Dial("tcp", srv.Addr())
+			if err != nil {
+				c.Close()
+				return
+			}
+			go io.Copy(c, up)
+			if n == 0 {
+				// The first connection: pass 200 KB on, then hold everything without reading or closing.
+				go func() { io.CopyN(up, c, 200<<10); select {} }()
+			} else {
+				go io.Copy(up, c)
+			}
+		}
+	}()
+	big := make([]byte, 64<<10)
+	pr, pw := io.Pipe()
+	go func() {
+		w := func(b []byte) error { _, err := pw.Write(b); return err }
+		err := w([]byte{'F', 'L', 'V', 1, 5, 0, 0, 0, 9, 0, 0, 0, 0})
+		if err == nil {
+			err = w(tag(9, 0, []byte{0x17, 0, 0, 0, 0, 1, 2, 3}))
+		}
+		for i := 0; i < 600 && err == nil; i++ {
+			v := append([]byte{0x27, 1, 0, 0, 0}, big...)
+			if i%10 == 0 {
+				v[0] = 0x17
+			}
+			err = w(tag(9, uint32(i*33), v))
+			time.Sleep(5 * time.Millisecond)
+		}
+		pw.CloseWithError(err)
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var mu sync.Mutex
+	var lines []string
+	cfg := Config{Endpoint: endpoint(t, ln.Addr().String(), "k"), Dial: netx.Options{Transport: "direct"}, Retries: -1,
+		WriteTimeout: 500 * time.Millisecond, Logf: func(f string, a ...any) {
+			mu.Lock()
+			lines = append(lines, fmt.Sprintf(f, a...))
+			mu.Unlock()
+		}}
+	if err := Run(ctx, pr, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("the stream stalled on the silent connection")
+	}
+	if n := srv.Count(); n < 2 {
+		t.Fatalf("%d sessions, want a second one after the first went silent", n)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(strings.Join(lines, "\n"), "stopped taking data") {
+		t.Errorf("the log does not say why:\n%s", strings.Join(lines, "\n"))
 	}
 }

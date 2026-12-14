@@ -17,6 +17,7 @@ type Session struct {
 	App, Stream string
 	TCURL       string
 	Messages    []*rtmp.Message // audio, video and data messages, in order
+	Commands    []string        // the AMF0 commands the client sent, in order
 }
 
 // Server records sessions.
@@ -70,6 +71,7 @@ func (s *Server) Snapshot() []Session {
 	for i, x := range s.Sessions {
 		out[i] = *x
 		out[i].Messages = append([]*rtmp.Message(nil), x.Messages...)
+		out[i].Commands = append([]string(nil), x.Commands...)
 	}
 	return out
 }
@@ -126,6 +128,9 @@ func (s *Server) handle(c net.Conn) {
 				return
 			}
 			txn := amf.Number(vals[1])
+			s.mu.Lock()
+			sess.Commands = append(sess.Commands, amf.String(vals[0]))
+			s.mu.Unlock()
 			switch amf.String(vals[0]) {
 			case "connect":
 				p := amf.Props(vals[2])

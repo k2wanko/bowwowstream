@@ -4,6 +4,8 @@
 package live
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,10 +35,31 @@ type Config struct {
 	Proxy      string `json:"proxy,omitempty"`
 	CAFile     string `json:"ca_file,omitempty"`
 	Font       string `json:"font,omitempty"`
+	// Reconnect is how long one connection may stay up before the daemon opens a new one, as a Go duration
+	// ("110m"); "" means DefaultReconnect and "0" never.
+	Reconnect string `json:"reconnect_every,omitempty"`
 	// Enabled is whether the stream should be running; "resume" starts the daemon only when it is.
 	Enabled bool `json:"enabled"`
 	// Disabled says why the daemon turned Enabled off by itself, such as a key the server refused.
 	Disabled string `json:"disabled,omitempty"`
+}
+
+// DefaultReconnect is a little under the two hours after which Muse's network drops a connection.
+const DefaultReconnect = 110 * time.Minute
+
+// ReconnectEvery is c.Reconnect as a duration.
+func (c Config) ReconnectEvery() (time.Duration, error) {
+	switch c.Reconnect {
+	case "":
+		return DefaultReconnect, nil
+	case "0":
+		return 0, nil
+	}
+	d, err := time.ParseDuration(c.Reconnect)
+	if err != nil || d < 0 || d > 0 && d < time.Minute {
+		return 0, fmt.Errorf("--reconnect-every %q: give a duration of a minute or more, such as 110m, or 0 for never", c.Reconnect)
+	}
+	return d, nil
 }
 
 // Status is what the daemon last reported.
@@ -87,6 +110,7 @@ func (d Dir) QueueDir() string    { return d.path("queue") }
 func (d Dir) SkipFile() string    { return d.path("skip") }
 func (d Dir) LockFile() string    { return d.path("daemon.lock") }
 func (d Dir) LogFile() string     { return d.path("daemon.log") }
+func (d Dir) KeyOKFile() string   { return d.path("key-ok") }
 
 // Ensure makes the directory and its queue, readable only by the user.
 func (d Dir) Ensure() error {
@@ -213,6 +237,26 @@ func (d Dir) ClearQueue() (int, error) {
 		_ = d.Skip() // the one playing is still open in the decoder
 	}
 	return len(names), err
+}
+
+// keyID names a key without revealing it.
+func keyID(key string) string {
+	h := sha256.Sum256([]byte("bowwowstream key\x00" + key))
+	return hex.EncodeToString(h[:8])
+}
+
+// KeyWorked reports whether the server once took a stream with this key.
+func (d Dir) KeyWorked(key string) bool {
+	b, err := os.ReadFile(d.KeyOKFile())
+	return err == nil && strings.TrimSpace(string(b)) == keyID(key)
+}
+
+// SetKeyWorked records that the server took a stream with this key.
+func (d Dir) SetKeyWorked(key string) error {
+	if d.KeyWorked(key) {
+		return nil
+	}
+	return writeAtomic(d.KeyOKFile(), []byte(keyID(key)+"\n"), 0o600)
 }
 
 // Skip asks the daemon to stop the sound playing now.
