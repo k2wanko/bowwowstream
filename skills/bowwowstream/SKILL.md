@@ -123,6 +123,41 @@ $bws status                                  # what it shows and plays, speed, a
   help until the key is fixed. Once a key has streamed, a refusal later (a hiccup on the service's side) is retried.
 - `stop` ends it and keeps it off, also across VMs. `autostart off` removes the lines from `~/.bashrc` and `~/.profile`.
 
+### Talking with an avatar
+
+When the user has an avatar (an idle clip or picture, optionally a talk clip and mouth pictures) and speech to play,
+the background stream shows it and makes it talk. Put the pack in a folder with an `avatar.json`:
+
+```json
+{"idle": "idle.mp4", "talk": "talk.mp4",
+ "mouth": {"x": 600, "y": 410, "frames": ["mouth0.png", "mouth1.png", "mouth2.png"]}}
+```
+
+`mouth` frames are transparent PNGs, closed first; `x`/`y` are their top-left corner in the idle picture's pixels.
+
+```sh
+$bws avatar check /home/hatch/avatar        # decodes every frame; prints ok/note/warning/problem lines
+$bws avatar /home/hatch/avatar              # use it (refused if check finds a problem); --clear goes back to the picture
+$bws bgm /home/hatch/out/bgm.mp3 --volume 0.3 --duck 0.25   # music, down to 25% of that while talking
+$bws say /home/hatch/out/line-001.wav --priority reply --caption "こんにちは"
+$bws say /home/hatch/out/urgent.wav --now   # fades out what is playing and plays this at once
+$bws idle                                   # stop talking, empty the queue, back to the idle clip
+```
+
+- Priorities: `reply` (answering someone in a conversation) before `comment` (answering a comment; the default)
+  before `chat` (small talk). Within one, the order they were queued.
+- `say` decodes the whole file before queueing it and prints its length, so a broken file is refused at once.
+- Read `avatar check`'s warnings to the user: a background that is not one flat colour, clips of different sizes or
+  backgrounds, and a large move to line up the heads are what make switches jump. Problems must be fixed first.
+- Clips are held in memory: about 40 MB a second at 720p. Keep loops short (a few seconds); `max_seconds` caps them.
+- Other programs can drive it too: `start --http 127.0.0.1:8787` opens `POST /say` (JSON `{"file", "priority",
+  "interrupt", "caption"}`), `/idle`, `/skip`, `/caption`, `/image`, `/bgm` and `GET /status` on this machine only;
+  files dropped in `~/.local/state/bowwowstream/inbox/{now,reply,comment,chat}/` are queued (write `.name.wav`, then
+  rename; `NAME.txt` beside it is its caption); and `$bws control` reads one command per line on standard input and
+  answers `ok` or `error: ...`.
+- If speech stops decoding it is dropped and the avatar goes back to idle; if ffmpeg stops taking frames for 20 s it is
+  restarted; if the daemon stops reporting for 90 s, `resume` (and so the Muse hook) kills and restarts it.
+
 ### A one-off stream
 
 For a single file, or when a background stream is not wanted, `stream` runs in the foreground until the input ends:
@@ -151,8 +186,8 @@ background stream is on.
 
 ## 5. Watch and stop
 
-- `~/.local/bin/bowwowstream status` (or `--json`): state, the bitrate and speed, the picture, the caption, the sound
-  playing and the queue. It exits with 3 when the stream should be running and is not; run `resume` then.
+- `~/.local/bin/bowwowstream status` (or `--json`): state, the bitrate and speed, the picture or avatar, idle or
+  talking, the caption, the sound playing, the queue and the music. It exits with 3 when the stream should be running and is not; run `resume` then.
 - `~/.local/bin/bowwowstream logs -n 30`: every 10 seconds the daemon logs the media time sent, the bitrate and the speed.
 - `speed` below 1.0x and the warning "slower than real time": the CPU cannot keep up. `stop`, then `start` again with
   `--preset low`, `--fps 24` or `--x264-preset ultrafast`. Muse gives one or two CPUs' worth of time.

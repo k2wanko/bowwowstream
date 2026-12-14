@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,8 +46,29 @@ func Daemon(ctx context.Context, d Dir, logf func(string, ...any), prepare Prepa
 	st.set(func(s *Status) { s.State = "starting" })
 	go st.loop(ctx)
 	defer func() {
-		st.set(func(s *Status) { s.State = "stopped"; s.Kbps, s.Speed, s.NowPlaying = 0, 0, "" })
+		st.set(func(s *Status) {
+			s.State = "stopped"
+			s.Kbps, s.Speed, s.NowPlaying, s.Mode, s.Control = 0, 0, "", "", ""
+		})
 	}()
+
+	tools := &controlTools{}
+	if cfg, err := d.ReadConfig(); err == nil {
+		inbox := cfg.Inbox
+		if inbox == "" {
+			inbox = d.path("inbox")
+		}
+		go watchInbox(ctx, d, inbox, logf)
+		st.set(func(s *Status) { s.Inbox = inbox })
+		if cfg.HTTP != "" {
+			if addr, err := serveControl(ctx, d, cfg.HTTP, tools, logf); err != nil {
+				logf("could not open the control interface on %s: %v", cfg.HTTP, err)
+			} else {
+				logf("control interface on http://%s", addr)
+				st.set(func(s *Status) { s.Control = addr })
+			}
+		}
+	}
 
 	failures := 0
 	captions := true
@@ -63,6 +83,10 @@ func Daemon(ctx context.Context, d Dir, logf func(string, ...any), prepare Prepa
 		}
 		plan, err := prepare(cfg)
 		if err == nil {
+			bin := plan.FFmpeg
+			w, h, _, _, _, _ := plan.Settings.Resolve()
+			tools.bin.Store(&bin)
+			tools.size.Store(&[2]int{w, h})
 			st.set(func(s *Status) {
 				s.Server = plan.Publish.Endpoint.Redacted()
 				s.Captions = plan.Captions && captions
@@ -116,7 +140,33 @@ func Daemon(ctx context.Context, d Dir, logf func(string, ...any), prepare Prepa
 	return nil
 }
 
-var errEncoder = errors.New("ffmpeg stopped")
+var (
+	errEncoder        = errors.New("ffmpeg stopped")
+	errEncoderStalled = errors.New("ffmpeg stopped taking pictures and sound")
+)
+
+// encoderStall is how long ffmpeg may take nothing before the watchdog stops it.
+const encoderStall = 20 * time.Second
+
+var stages struct {
+	sync.Mutex
+	m map[Dir]*stage
+}
+
+// stageFor keeps the stage (and so the decoded avatar) from one life of the encoder to the next.
+func (d Dir) stageFor(w, h int) *stage {
+	stages.Lock()
+	defer stages.Unlock()
+	if s := stages.m[d]; s != nil && s.w == w && s.h == h {
+		return s
+	}
+	if stages.m == nil {
+		stages.m = map[Dir]*stage{}
+	}
+	s := newStage(w, h)
+	stages.m[d] = s
+	return s
+}
 
 // run is one life of the encoder: ffmpeg reads raw pictures and sound that this process writes at real-time pace,
 // and its FLV goes to the server.
@@ -186,14 +236,39 @@ func run(ctx context.Context, d Dir, plan Plan, st *keeper, logf func(string, ..
 		}
 	}()
 
-	var frame atomic.Pointer[[]byte]
-	black := blackFrame(w, h)
-	frame.Store(&black)
+	sg := d.stageFor(w, h)
+	var vLast, aLast atomic.Int64
+	vLast.Store(time.Now().UnixNano())
+	aLast.Store(time.Now().UnixNano())
+	audio := newAudioEngine(rctx, d, plan.FFmpeg, st, sg, logf)
 	var feeders sync.WaitGroup
-	feeders.Add(3)
-	go func() { defer feeders.Done(); watchImage(rctx, d, plan.FFmpeg, w, h, &frame, logf) }()
-	go func() { defer feeders.Done(); defer vw.Close(); feedVideo(rctx, vw, &frame, fps) }()
-	go func() { defer feeders.Done(); defer aw.Close(); feedAudio(rctx, d, plan.FFmpeg, aw, st, logf) }()
+	feeders.Add(5)
+	go func() { defer feeders.Done(); watchImage(rctx, d, plan.FFmpeg, sg, logf) }()
+	go func() { defer feeders.Done(); watchAvatar(rctx, d, plan.FFmpeg, sg, fps, st, logf) }()
+	go func() { defer feeders.Done(); defer vw.Close(); feedVideo(rctx, vw, sg, fps, &vLast) }()
+	go func() { defer feeders.Done(); defer aw.Close(); audio.run(aw, &aLast) }()
+	var stalled atomic.Bool
+	go func() {
+		// The watchdog: an ffmpeg that stops taking pictures and sound has hung, and would hold the stream frozen
+		// on the last picture; it is stopped, and the daemon starts a new one.
+		defer feeders.Done()
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-rctx.Done():
+				return
+			case <-t.C:
+			}
+			last := min(vLast.Load(), aLast.Load())
+			if since := time.Since(time.Unix(0, last)); since > encoderStall {
+				logf("ffmpeg has taken no pictures or sound for %s; starting it again", since.Round(time.Second))
+				stalled.Store(true)
+				cancel()
+				return
+			}
+		}
+	}()
 
 	pcfg := plan.Publish
 	pcfg.Logf = logf
@@ -217,6 +292,9 @@ func run(ctx context.Context, d Dir, plan Plan, st *keeper, logf func(string, ..
 	logs.Wait()
 	if ctx.Err() != nil {
 		return nil
+	}
+	if stalled.Load() {
+		return errEncoderStalled
 	}
 	if perr != nil && !errors.Is(perr, publish.ErrNothing) {
 		return perr
@@ -243,57 +321,6 @@ func blackFrame(w, h int) []byte {
 	return b
 }
 
-// feedVideo writes the current picture fps times a second, on a schedule kept from the start, so that the frame
-// count and the clock stay together.
-func feedVideo(ctx context.Context, w io.Writer, frame *atomic.Pointer[[]byte], fps int) {
-	start := time.Now()
-	for n := int64(0); ; n++ {
-		due := start.Add(time.Duration(n) * time.Second / time.Duration(fps))
-		if wait := time.Until(due); wait > 0 {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(wait):
-			}
-		} else if ctx.Err() != nil {
-			return
-		}
-		if _, err := w.Write(*frame.Load()); err != nil {
-			return
-		}
-	}
-}
-
-// watchImage loads the picture again whenever its file changes.
-func watchImage(ctx context.Context, d Dir, bin string, w, h int, frame *atomic.Pointer[[]byte], logf func(string, ...any)) {
-	var seen string
-	for {
-		key := ""
-		if fi, err := os.Stat(d.ImageFile()); err == nil {
-			key = fmt.Sprintf("%d/%d", fi.Size(), fi.ModTime().UnixNano())
-		}
-		if key != seen {
-			seen = key
-			if key == "" {
-				b := blackFrame(w, h)
-				frame.Store(&b)
-			} else if b, err := decodeFrame(ctx, bin, d.ImageFile(), w, h); err != nil {
-				if ctx.Err() == nil {
-					logf("could not show the picture %s: %v", d.ImageLabel(), err)
-				}
-			} else {
-				frame.Store(&b)
-				logf("showing %s", d.ImageLabel())
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(500 * time.Millisecond):
-		}
-	}
-}
-
 // DecodeFrame turns the picture in file into one raw frame of w by h; it also checks that a picture can be shown.
 func DecodeFrame(ctx context.Context, bin, file string, w, h int) ([]byte, error) {
 	return decodeFrame(ctx, bin, file, w, h)
@@ -314,122 +341,6 @@ func decodeFrame(ctx context.Context, bin, file string, w, h int) ([]byte, error
 	}
 	return out, nil
 }
-
-// chunk is 20 ms of s16le 48 kHz stereo.
-const chunk = ffmpeg.PCMRate / 50 * ffmpeg.PCMChannels * 2
-
-// feedAudio writes 20 ms of sound every 20 ms: the queue's first file while there is one, else silence. A file
-// is removed from the queue once it has played, or when it is skipped.
-func feedAudio(ctx context.Context, d Dir, bin string, w io.Writer, st *keeper, logf func(string, ...any)) {
-	var cur *player
-	defer func() {
-		if cur != nil {
-			cur.stop()
-		}
-	}()
-	buf := make([]byte, chunk)
-	start := time.Now()
-	for n := int64(0); ; n++ {
-		due := start.Add(time.Duration(n) * 20 * time.Millisecond)
-		if wait := time.Until(due); wait > 0 {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(wait):
-			}
-		} else if ctx.Err() != nil {
-			return
-		}
-		if n%10 == 0 {
-			if _, err := os.Stat(d.SkipFile()); err == nil {
-				os.Remove(d.SkipFile())
-				if cur != nil {
-					logf("skipped %s", Label(cur.name))
-					cur.stop()
-					cur.remove()
-					cur = nil
-					st.set(func(s *Status) { s.NowPlaying = "" })
-				}
-			}
-			if cur == nil {
-				if names, _ := d.Queue(); len(names) > 0 {
-					cur = startPlayer(ctx, d, bin, names[0], logf)
-					label := Label(names[0])
-					logf("playing %s", label)
-					st.set(func(s *Status) { s.NowPlaying = label })
-				}
-			}
-		}
-		clear(buf)
-		if cur != nil {
-			k, err := io.ReadFull(cur.out, buf)
-			if err != nil {
-				clear(buf[k:])
-				if perr := cur.stop(); perr != nil && cur.read == 0 && k == 0 {
-					logf("could not play %s: %v", Label(cur.name), perr)
-				}
-				cur.remove()
-				cur = nil
-				st.set(func(s *Status) { s.NowPlaying = "" })
-			} else {
-				cur.read += k
-			}
-		}
-		if _, err := w.Write(buf); err != nil {
-			return
-		}
-	}
-}
-
-type player struct {
-	d      Dir
-	name   string
-	cmd    *exec.Cmd
-	out    io.Reader
-	stderr *strings.Builder
-	read   int
-}
-
-func startPlayer(ctx context.Context, d Dir, bin, name string, logf func(string, ...any)) *player {
-	p := &player{d: d, name: name, stderr: &strings.Builder{}}
-	p.cmd = exec.CommandContext(ctx, bin, ffmpeg.PCMArgs(filepath.Join(d.QueueDir(), name))...)
-	p.cmd.Stderr = p.stderr
-	out, err := p.cmd.StdoutPipe()
-	if err == nil {
-		err = p.cmd.Start()
-	}
-	if err != nil {
-		logf("could not play %s: %v", Label(name), err)
-		p.cmd = nil
-		p.out = strings.NewReader("")
-		return p
-	}
-	p.out = bufio.NewReaderSize(out, 64<<10)
-	return p
-}
-
-// stop ends the decoder and returns its error, if it failed.
-func (p *player) stop() error {
-	if p.cmd == nil {
-		return nil
-	}
-	finished := p.cmd.ProcessState != nil
-	if !finished {
-		// The decoder may be blocked writing sound we no longer read, where only SIGKILL reaches it.
-		p.cmd.Process.Kill()
-	}
-	err := p.cmd.Wait()
-	p.cmd = nil
-	if !finished && p.read > 0 {
-		return nil // stopped by us, after it played
-	}
-	if err != nil && p.stderr.Len() > 0 {
-		return fmt.Errorf("%v: %s", err, strings.TrimSpace(p.stderr.String()))
-	}
-	return err
-}
-
-func (p *player) remove() { os.Remove(filepath.Join(p.d.QueueDir(), p.name)) }
 
 // keeper holds the status and writes it to status.json.
 type keeper struct {
@@ -454,6 +365,9 @@ func (k *keeper) flush() {
 	k.mu.Lock()
 	k.s.Updated = time.Now()
 	k.s.Image = k.d.ImageLabel()
+	if k.s.Mode == "" {
+		k.s.Mode = "idle"
+	}
 	k.s.Caption = k.d.Caption()
 	k.s.Queue = labels
 	s := k.s

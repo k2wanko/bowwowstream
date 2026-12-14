@@ -17,6 +17,10 @@ target is the VM of [Muse](https://muse.ai/).
 - **Runs in the background and comes back:** `start` keeps one encoder streaming while you swap the picture, the
   caption and queued sounds (WAV, MP3...) from the command line, without reconnecting. Its state lives in the home
   directory, so `resume`, or the lines it adds to `~/.bashrc` and `~/.profile`, start it again in a new VM.
+- **Talks with an avatar:** idle and talk clips with the head lined up between them, a mouth that follows the
+  loudness of the voice, a priority queue (reply > comment > chat) with interruptions, background music that goes
+  down while talking, and watchdogs that go back to idle or restart the encoder when something hangs. Commands come
+  from the command line, a local HTTP interface, a watched folder or standard input.
 - **`doctor`** checks the CPU (including whether x264 uses AVX-512), ffmpeg, DNS, the direct path, the proxy, TLS and RTMP connect, and says what to allow.
   It never sends the key.
 
@@ -40,6 +44,16 @@ bowwowstream stream --test-pattern --duration 1m --key-file ~/.youtube.key rtmps
 bowwowstream stream --loop --key-file ~/.youtube.key video.mp4 rtmps://a.rtmps.youtube.com/live2
 bowwowstream stream --image cover.png --audio radio.mp3 --loop --key-file ~/.youtube.key rtmps://a.rtmps.youtube.com/live2
 ffmpeg -re -i in.mp4 -c:v libx264 -g 60 -c:a aac -f flv - | bowwowstream stream --flv - rtmp://live.twitch.tv/app/KEY
+```
+
+Talking with an avatar (see the Japanese README for `avatar.json` and the HTTP interface):
+
+```sh
+bowwowstream avatar check ./pack && bowwowstream avatar ./pack
+bowwowstream bgm bgm.mp3 --volume 0.3 --duck 0.25
+bowwowstream say reply.wav --priority reply --caption "Hello"
+bowwowstream say urgent.wav --now
+bowwowstream idle
 ```
 
 The background stream:

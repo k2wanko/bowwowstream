@@ -369,6 +369,11 @@ func PCMArgs(file string) []string {
 		"-f", "s16le", "-ar", strconv.Itoa(PCMRate), "-ac", strconv.Itoa(PCMChannels), "pipe:1"}
 }
 
+// LoopPCMArgs decode the sound of file like PCMArgs, over and over without end.
+func LoopPCMArgs(file string) []string {
+	return append([]string{"-hide_banner", "-nostdin", "-loglevel", "error", "-stream_loop", "-1"}, PCMArgs(file)[4:]...)
+}
+
 // escapeFilterValue quotes a path for a filter option written inside single quotes.
 func escapeFilterValue(s string) string {
 	return strings.ReplaceAll(s, `'`, `'\''`)

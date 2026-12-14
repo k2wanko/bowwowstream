@@ -32,9 +32,15 @@ const liveUsage = `background stream:
   bowwowstream stop                                   stop it (and do not resume it)
   bowwowstream status [--json]                        what it is doing; exit status 3 when it is not running
   bowwowstream image FILE | --clear                   show this picture (PNG, JPEG, ...) from now on
-  bowwowstream play FILE...                           queue sounds (WAV, MP3, ...); silence when the queue is empty
+  bowwowstream play [-p reply|comment|chat] [--now] [--caption T] FILE...
+                                                      queue sounds (WAV, MP3, ...) by priority; silence when empty
+  bowwowstream say FILE [--priority P] [--now] [--caption T]   the same, for one line of speech
+  bowwowstream idle                                   stop talking: fade out, empty the queue, back to idle
   bowwowstream queue [clear]                          list the queue, or empty it
   bowwowstream skip                                   stop the sound playing now and go on to the next
+  bowwowstream avatar DIR | check DIR | --clear       use an avatar pack (idle/talk clips, mouth pictures)
+  bowwowstream bgm FILE [--volume 0.3] [--duck 0.25] | --clear   background music, lowered while talking
+  bowwowstream control                                read commands from standard input, one per line
   bowwowstream caption TEXT | --clear                 draw a line of text over the picture
   bowwowstream logs [-n 50] [-f]                      the daemon's log
   bowwowstream resume [--quiet]                       start the daemon again if it should be running
@@ -158,6 +164,8 @@ func runStart(args []string) error {
 		image      = fs.String("image", "", "picture to show from the start")
 		caption    = fs.String("caption", "", "caption to draw from the start")
 		noAuto     = fs.Bool("no-autostart", false, "do not add the resume line to ~/.bashrc and ~/.profile")
+		httpAddr   = fs.String("http", "", "also take commands over HTTP on this address of this machine, such as 127.0.0.1:8787 (\"\" to turn it off)")
+		inbox      = fs.String("inbox", "", "folder to watch for sounds to play (default: inbox in the state folder)")
 		reconnect  = fs.String("reconnect-every", "", "open a new connection after this long, before the network drops it (default 110m, a little under Muse's two hours; 0 for never)")
 	)
 	fs.Usage = func() {
@@ -250,6 +258,22 @@ func runStart(args []string) error {
 	str("ffmpeg", &cfg.FFmpeg, *ffmpegPath)
 	str("font", &cfg.Font, *font)
 	str("reconnect-every", &cfg.Reconnect, *reconnect)
+	str("http", &cfg.HTTP, *httpAddr)
+	if set["inbox"] {
+		cfg.Inbox = ""
+		if *inbox != "" {
+			abs, err := filepath.Abs(*inbox)
+			if err != nil {
+				return err
+			}
+			cfg.Inbox = abs
+		}
+	}
+	if cfg.HTTP != "" {
+		if err := live.CheckLoopback(cfg.HTTP); err != nil {
+			return err
+		}
+	}
 	str("transport", &cfg.Transport, dial.transport)
 	str("proxy", &cfg.Proxy, dial.proxy)
 	str("ca-file", &cfg.CAFile, dial.caFile)
@@ -415,8 +439,31 @@ func runResume(args []string) error {
 		return nil
 	}
 	if pid, ok := d.Running(); ok {
-		say("already running (pid %d)", pid)
-		return nil
+		st, err := d.ReadStatus()
+		stale := err == nil && st.PID == pid && !st.Updated.IsZero() && time.Since(st.Updated) > hungAfter
+		if !stale {
+			say("already running (pid %d)", pid)
+			return nil
+		}
+		// The daemon writes its status every two seconds; one that has not for this long is hung, and holding
+		// the lock keeps a working one from starting.
+		if *dryRun {
+			say("would restart the stream: the daemon (pid %d) has not reported for %s", pid, time.Since(st.Updated).Round(time.Second))
+			return nil
+		}
+		if pid > 1 {
+			syscall.Kill(pid, syscall.SIGKILL)
+		}
+		for i := 0; i < 40; i++ {
+			if _, ok := d.Running(); !ok {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if _, ok := d.Running(); ok {
+			return fmt.Errorf("the daemon (pid %d) is hung and could not be stopped", pid)
+		}
+		say("the daemon (pid %d) had hung; stopped it", pid)
 	}
 	if *dryRun {
 		say("would start the stream again")
@@ -444,6 +491,9 @@ func firstLine(s string) string {
 }
 
 var errNotRunning = errors.New("not running")
+
+// hungAfter is how long a daemon may go without writing its status before "resume" counts it as hung.
+const hungAfter = 90 * time.Second
 
 func runStatus(args []string) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
@@ -514,6 +564,14 @@ func printStatus(d live.Dir, asJSON bool) error {
 			}
 		}
 		fmt.Printf("caption:   %s\n", cap)
+		mode := "idle"
+		if running && s.Mode != "" {
+			mode = s.Mode
+		}
+		fmt.Printf("mode:      %s\n", mode)
+		if s.Avatar != "" || running {
+			fmt.Printf("avatar:    %s\n", orNone(s.Avatar, orNone(d.AvatarLabel(), "none (bowwowstream avatar DIR)")))
+		}
 		fmt.Printf("playing:   %s\n", orNone(s.NowPlaying, "silence"))
 		waiting := s.Queue
 		if s.NowPlaying != "" && len(waiting) > 0 {
@@ -523,6 +581,15 @@ func printStatus(d live.Dir, asJSON bool) error {
 			fmt.Printf("queue:     %d waiting: %s\n", len(waiting), strings.Join(waiting, ", "))
 		} else {
 			fmt.Printf("queue:     empty\n")
+		}
+		if b, err := d.ReadBGM(); err == nil {
+			fmt.Printf("music:     %s at %.0f%%, %.0f%% of that while talking\n", b.Name, b.Volume*100, b.Duck*100)
+		}
+		if running && s.Control != "" {
+			fmt.Printf("control:   http://%s\n", s.Control)
+		}
+		if running && s.Inbox != "" {
+			fmt.Printf("inbox:     %s\n", s.Inbox)
 		}
 		if cfg.Disabled != "" {
 			fmt.Printf("stopped:   %s\n", cfg.Disabled)
@@ -604,55 +671,6 @@ func runImage(args []string) error {
 		return err
 	}
 	fmt.Printf("picture: %s%s\n", filepath.Base(args[0]), notRunningNote(d))
-	return nil
-}
-
-func runPlay(args []string) error {
-	if len(args) == 0 {
-		return errors.New("usage: bowwowstream play FILE... (WAV, MP3, or anything ffmpeg plays)")
-	}
-	d, err := liveDir()
-	if err != nil {
-		return err
-	}
-	plan, err := planForChecks(d)
-	if err != nil {
-		return err
-	}
-	for _, f := range args {
-		if err := checkSound(plan.FFmpeg, f); err != nil {
-			return fmt.Errorf("cannot play %s: %v", f, err)
-		}
-	}
-	for _, f := range args {
-		if _, err := d.Enqueue(f); err != nil {
-			return err
-		}
-	}
-	q, _ := d.Queue()
-	fmt.Printf("queued %d; %d in the queue%s\n", len(args), len(q), notRunningNote(d))
-	return nil
-}
-
-// checkSound decodes the first moment of file, so that a file ffmpeg cannot play is refused now.
-func checkSound(bin, file string) error {
-	if _, err := os.Stat(file); err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, bin, "-hide_banner", "-nostdin", "-loglevel", "error", "-i", file,
-		"-vn", "-t", "0.1", "-f", "s16le", "-").Output()
-	if err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) && len(ee.Stderr) > 0 {
-			return errors.New(strings.TrimSpace(string(ee.Stderr)))
-		}
-		return err
-	}
-	if len(out) == 0 {
-		return errors.New("it has no sound")
-	}
 	return nil
 }
 

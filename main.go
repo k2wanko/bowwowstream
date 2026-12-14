@@ -76,6 +76,16 @@ func main() {
 		err = runImage(os.Args[2:])
 	case "play":
 		err = runPlay(os.Args[2:])
+	case "say":
+		err = runSay(os.Args[2:])
+	case "idle":
+		err = runIdle(os.Args[2:])
+	case "avatar":
+		err = runAvatar(os.Args[2:])
+	case "bgm":
+		err = runBGM(os.Args[2:])
+	case "control":
+		err = runControl(os.Args[2:])
 	case "queue":
 		err = runQueue(os.Args[2:])
 	case "skip":

@@ -12,7 +12,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -38,6 +37,10 @@ type Config struct {
 	// Reconnect is how long one connection may stay up before the daemon opens a new one, as a Go duration
 	// ("110m"); "" means DefaultReconnect and "0" never.
 	Reconnect string `json:"reconnect_every,omitempty"`
+	// HTTP is the address of the control interface, such as 127.0.0.1:8787; "" for none.
+	HTTP string `json:"http,omitempty"`
+	// Inbox is the folder watched for sounds to play; "" for the state directory's inbox.
+	Inbox string `json:"inbox,omitempty"`
 	// Enabled is whether the stream should be running; "resume" starts the daemon only when it is.
 	Enabled bool `json:"enabled"`
 	// Disabled says why the daemon turned Enabled off by itself, such as a key the server refused.
@@ -76,6 +79,11 @@ type Status struct {
 	Caption    string    `json:"caption"`
 	Captions   bool      `json:"captions"` // whether captions can be drawn
 	NowPlaying string    `json:"now_playing"`
+	Mode       string    `json:"mode"` // idle or talking
+	Avatar     string    `json:"avatar,omitempty"`
+	BGM        string    `json:"bgm,omitempty"`
+	Control    string    `json:"control,omitempty"` // the address the HTTP interface listens on
+	Inbox      string    `json:"inbox,omitempty"`
 	Queue      []string  `json:"queue"`
 	LastError  string    `json:"last_error,omitempty"`
 }
@@ -112,9 +120,12 @@ func (d Dir) LockFile() string    { return d.path("daemon.lock") }
 func (d Dir) LogFile() string     { return d.path("daemon.log") }
 func (d Dir) KeyOKFile() string   { return d.path("key-ok") }
 
-// Ensure makes the directory and its queue, readable only by the user.
+// Ensure makes the directory, its queue and its inbox, readable only by the user.
 func (d Dir) Ensure() error {
 	if err := os.MkdirAll(d.QueueDir(), 0o700); err != nil {
+		return err
+	}
+	if err := EnsureInbox(d.path("inbox")); err != nil {
 		return err
 	}
 	return os.Chmod(string(d), 0o700)
@@ -202,43 +213,6 @@ func (d Dir) Caption() string {
 	return string(b)
 }
 
-// Enqueue copies the sound at src to the end of the queue and returns its name there.
-func (d Dir) Enqueue(src string) (string, error) {
-	name := fmt.Sprintf("%019d-%s", time.Now().UnixNano(), sanitize(filepath.Base(src)))
-	return name, copyAtomic(src, filepath.Join(d.QueueDir(), name))
-}
-
-// Queue lists the sounds waiting, the one playing first.
-func (d Dir) Queue() ([]string, error) {
-	ents, err := os.ReadDir(d.QueueDir())
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var names []string
-	for _, e := range ents {
-		if !e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
-			names = append(names, e.Name())
-		}
-	}
-	sort.Strings(names)
-	return names, nil
-}
-
-// ClearQueue removes every sound waiting, and the one playing.
-func (d Dir) ClearQueue() (int, error) {
-	names, err := d.Queue()
-	for _, n := range names {
-		os.Remove(filepath.Join(d.QueueDir(), n))
-	}
-	if len(names) > 0 {
-		_ = d.Skip() // the one playing is still open in the decoder
-	}
-	return len(names), err
-}
-
 // keyID names a key without revealing it.
 func keyID(key string) string {
 	h := sha256.Sum256([]byte("bowwowstream key\x00" + key))
@@ -257,17 +231,6 @@ func (d Dir) SetKeyWorked(key string) error {
 		return nil
 	}
 	return writeAtomic(d.KeyOKFile(), []byte(keyID(key)+"\n"), 0o600)
-}
-
-// Skip asks the daemon to stop the sound playing now.
-func (d Dir) Skip() error { return os.WriteFile(d.SkipFile(), nil, 0o600) }
-
-// Label is a queue entry's name as the user gave it.
-func Label(name string) string {
-	if i := strings.IndexByte(name, '-'); i == 19 {
-		return name[i+1:]
-	}
-	return name
 }
 
 // Running returns the daemon's process id when one holds the lock.
